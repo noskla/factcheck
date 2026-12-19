@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"bytes"
+	"regexp"
 	"strings"
 
 	"factcheck/internal/articles"
@@ -39,7 +40,9 @@ type Classification struct {
 	IsArticle   bool
 	Reason      string // set when terminal rejection applies
 	ContentHash string
+	Title       string // extracted page/article title
 	Text        string // extracted main content (approved pages only)
+	Method      string // extraction layer that succeeded
 }
 
 // ClassifyPage applies deterministic HTTP and extraction signals first. It
@@ -54,7 +57,7 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 	if doc.StatusCode == 401 || doc.StatusCode == 403 {
 		// 403 can be a bot-block; treat as unavailable rather than paywall
 		// unless paywall signals are present.
-		if hasPaywallSignals(doc, extractMainText(doc.Body)) {
+		if hasPaywallSignals(doc, extractHTMLText(string(doc.Body))) {
 			return Classification{Reason: ReasonPaywall}
 		}
 		return Classification{Reason: ReasonUnavailable}
@@ -66,25 +69,72 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 		return Classification{Reason: ReasonUnavailable}
 	}
 
-	text := extractMainText(doc.Body)
+	content := ExtractContent(doc)
+	text := content.Text
 	if hasPaywallSignals(doc, text) {
 		return Classification{Reason: ReasonPaywall}
 	}
-	if len(bytes.TrimSpace(doc.Body)) == 0 || len(strings.TrimSpace(text)) < 80 {
-		// Empty extraction or too little text to be an article.
-		if looksLikeNonArticle(doc) {
-			return Classification{Reason: ReasonNotAnArticle}
-		}
-		return Classification{Reason: ReasonUnprocessable}
+	if looksLikeNonArticle(doc, content.Title) {
+		return Classification{Reason: ReasonNotAnArticle, Title: content.Title}
 	}
-	if looksLikeNonArticle(doc) {
-		return Classification{Reason: ReasonNotAnArticle}
+	// Require a substantial body of real prose. Boilerplate-only pages
+	// (navigation, listings) fall below this and are rejected rather than
+	// mis-analyzed.
+	if len(bytes.TrimSpace(doc.Body)) == 0 || len([]rune(strings.TrimSpace(text))) < minProseRunes {
+		if looksLikeListingPage(doc) {
+			return Classification{Reason: ReasonNotAnArticle, Title: content.Title}
+		}
+		return Classification{Reason: ReasonUnprocessable, Title: content.Title}
+	}
+	if looksLikeListingPage(doc) {
+		return Classification{Reason: ReasonNotAnArticle, Title: content.Title}
 	}
 	return Classification{
 		IsArticle:   true,
+		Title:       content.Title,
 		Text:        text,
+		Method:      content.Method,
 		ContentHash: hashBytes(doc.Body),
 	}
+}
+
+// looksLikeListingPage reports whether the page is a category/tag/listing
+// page rather than a single article. The signal is the share of visible text
+// that sits inside anchor tags: a listing page's text is mostly link titles,
+// while an article's text is mostly prose with a minority of links. Nav and
+// chrome are removed first so article pages with many menu links are not
+// misflagged.
+func looksLikeListingPage(doc *fetcher.Document) bool {
+	body := string(doc.Body)
+	// Remove chrome before measuring so navigation links don't count.
+	seg := body
+	for _, tag := range boilerplateTags {
+		seg = removeBlocks(seg, tag)
+	}
+	linkTextLen := anchorTextLen(seg)
+	totalTextLen := len([]rune(normalizeText(stripTags(seg))))
+	if totalTextLen == 0 {
+		return false
+	}
+	linkCount := strings.Count(strings.ToLower(seg), "<a ")
+	// Majority of the visible text being link text, across many links,
+	// indicates a listing/index page rather than an article.
+	if linkCount >= 10 && float64(linkTextLen)/float64(totalTextLen) > 0.6 {
+		return true
+	}
+	return false
+}
+
+// anchorTextLen returns the total length of text contained within <a> tags.
+func anchorTextLen(s string) int {
+	re := regexp.MustCompile(`(?is)<a\b[^>]*>(.*?)</a>`)
+	total := 0
+	for _, m := range re.FindAllStringSubmatch(s, -1) {
+		if len(m) >= 2 {
+			total += len([]rune(normalizeText(stripTags(m[1]))))
+		}
+	}
+	return total
 }
 
 // hasPaywallSignals detects access controls from (a) dedicated meta tags and
@@ -130,14 +180,8 @@ func hasPaywallSignals(doc *fetcher.Document, visibleText string) bool {
 	return false
 }
 
-func looksLikeNonArticle(doc *fetcher.Document) bool {
-	body := strings.ToLower(string(doc.Body))
-	title := ""
-	if i := strings.Index(body, "<title>"); i >= 0 {
-		if j := strings.Index(body[i:], "</title>"); j > 0 {
-			title = body[i+7 : i+j]
-		}
-	}
+func looksLikeNonArticle(doc *fetcher.Document, title string) bool {
+	title = strings.ToLower(title)
 	nonArticleTitles := []string{"login", "sign in", "search results", "404", "not found", "error"}
 	for _, t := range nonArticleTitles {
 		if strings.Contains(title, t) {
@@ -151,51 +195,6 @@ func looksLikeNonArticle(doc *fetcher.Document) bool {
 		return true
 	}
 	return false
-}
-
-// extractMainText extracts readable text from HTML using deterministic
-// signals: prefer <article>, then <main>, then <body>; strip scripts/styles
-// and tags. This is a deliberately simple extractor for the vertical slice.
-func extractMainText(body []byte) string {
-	html := string(body)
-	lower := strings.ToLower(html)
-
-	segment := html
-	for _, tag := range []string{"article", "main", "body"} {
-		if i := strings.Index(lower, "<"+tag); i >= 0 {
-			end := strings.Index(lower[i:], "</"+tag+">")
-			if end > 0 {
-				segment = html[i : i+end]
-			} else {
-				segment = html[i:]
-			}
-			break
-		}
-	}
-
-	// Remove script/style/noscript blocks.
-	for _, tag := range []string{"script", "style", "noscript", "svg"} {
-		segment = removeBlocks(segment, tag)
-	}
-	// Strip tags.
-	var b strings.Builder
-	inTag := false
-	for _, r := range segment {
-		switch r {
-		case '<':
-			inTag = true
-		case '>':
-			inTag = false
-			b.WriteRune(' ')
-		default:
-			if !inTag {
-				b.WriteRune(r)
-			}
-		}
-	}
-	// Collapse whitespace.
-	fields := strings.Fields(b.String())
-	return strings.Join(fields, " ")
 }
 
 func removeBlocks(s, tag string) string {

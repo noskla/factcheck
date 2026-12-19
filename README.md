@@ -113,6 +113,24 @@ a reason code, safe message, and `attempted_at` — never fabricated scores.
 - SSRF: every DNS answer validated, address pinned during connect, redirects
   revalidated, non-public ranges (incl. cloud metadata) blocked.
 
+## Content extraction and evidence quality
+
+Articles are recovered with a layered extractor (`internal/analysis/extract.go`)
+that compares semantic HTML, JSON-LD `articleBody`, and embedded framework
+state JSON (Next.js `__NEXT_DATA__` / Apollo `content.blocks[]`), keeping the
+dominant clean body. This handles server-rendered, structured-data, and
+client-rendered (SPA) sites. Evidence candidates are filtered to independent,
+topically relevant, article-type URLs (`internal/sources/filter.go`): the
+submitted article's own domain, section/listing pages, and unrelated results
+are excluded. Source descriptions/quotes are intentionally not displayed —
+auto-extracted excerpts were inaccurate.
+
+A development tool renders the extraction/classification for a real URL:
+
+```bash
+go run ./cmd/debug "https://example.com/article"
+```
+
 ## Project layout
 
 See `AGENTS.md` for the repository map and engineering rules, and

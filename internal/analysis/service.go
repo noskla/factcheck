@@ -51,12 +51,14 @@ type SubmitResponse struct {
 	ContentChanged      bool        `json:"content_changed,omitempty"`
 }
 
+// SourceDTO is one evidence source as exposed by the API. Descriptions and
+// quotes are intentionally NOT included: auto-extracted excerpts were
+// inaccurate (often navigation boilerplate) and misrepresented the sources.
 type SourceDTO struct {
-	URL            string  `json:"url"`
-	Role           string  `json:"role"`
-	FetchStatus    string  `json:"fetch_status"`
-	Excerpt        *string `json:"excerpt,omitempty"`
-	UsedInDecision bool    `json:"used_in_decision"`
+	URL            string `json:"url"`
+	Role           string `json:"role"`
+	FetchStatus    string `json:"fetch_status"`
+	UsedInDecision bool   `json:"used_in_decision"`
 }
 
 // Submit validates, canonicalizes, and routes a submitted URL: cached success,
@@ -151,7 +153,7 @@ func (s *Service) GetAnalysis(ctx context.Context, id string) (*SubmitResponse, 
 		for _, src := range sources {
 			resp.Sources = append(resp.Sources, SourceDTO{
 				URL: src.CanonicalURL, Role: src.EvidenceRole,
-				FetchStatus: src.FetchStatus, Excerpt: src.Excerpt,
+				FetchStatus:    src.FetchStatus,
 				UsedInDecision: src.UsedInDecision,
 			})
 		}
@@ -314,7 +316,7 @@ func (s *Service) cachedSuccessResponse(ctx context.Context, a *storage.Analysis
 	for _, src := range sources {
 		resp.Sources = append(resp.Sources, SourceDTO{
 			URL: src.CanonicalURL, Role: src.EvidenceRole,
-			FetchStatus: src.FetchStatus, Excerpt: src.Excerpt,
+			FetchStatus:    src.FetchStatus,
 			UsedInDecision: src.UsedInDecision,
 		})
 	}

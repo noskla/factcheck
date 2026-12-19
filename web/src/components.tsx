@@ -242,7 +242,9 @@ export function ResultView({
                   {s.url}
                 </a>{" "}
                 <span className="source-role">[{s.role}]</span>
-                {s.excerpt && <p className="source-excerpt">{s.excerpt}</p>}
+                {s.fetch_status !== "fetched" && (
+                  <span className="source-role"> ({s.fetch_status})</span>
+                )}
               </li>
             ))}
           </ol>

@@ -38,6 +38,7 @@ var (
 // EvidenceBundle is the immutable input sent to the model.
 type EvidenceBundle struct {
 	ArticleURL     string
+	ArticleTitle   string
 	ArticleExcerpt string
 	Sources        []EvidenceSource
 	BundleHash     string

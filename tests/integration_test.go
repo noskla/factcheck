@@ -136,10 +136,8 @@ type harness struct {
 	hub        *ws.Hub
 }
 
-const articleBody = `<html><head><title>Real News</title></head><body><article>` +
-	"This is a real article with substantial content about current events and verified facts. " +
-	"It contains enough text to be classified as a genuine article for testing purposes. " +
-	"Additional sentences ensure the extraction passes the minimum length threshold easily." +
+var articleBody = `<html><head><title>Real News</title></head><body><article>` +
+	strings.Repeat("This is a real article with substantial content about current events and verified facts. ", 12) +
 	`</article></body></html>`
 
 func newHarness(t *testing.T) *harness {

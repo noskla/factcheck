@@ -64,13 +64,17 @@ var resultSchema = map[string]any{
 	"additionalProperties": false,
 }
 
-const systemPrompt = `You are an evidence-based article assessment engine. You receive an article excerpt and approved evidence sources. Produce ONLY a JSON object assessing the article with these fields:
-- category: lowercase snake_case topic (e.g. politics, economy, sociology, technology, health, science)
-- misinformation_level: integer 0-100, severity of false, unsupported, partially true, or decontextualized claims
-- manipulation_level: integer 0-100, deceptive framing, selective omission, emotional manipulation, or manipulated media
-- bias: integer -2 (far left) to 2 (far right), or false when not politically applicable
+const systemPrompt = `You are a rigorous, evidence-based fact-checking engine. You are given the FULL text of an article and a set of independent evidence sources gathered about its topic. Produce ONLY a single JSON object, no markdown, no commentary.
 
-Base the assessment only on the provided evidence. Express uncertainty through the levels; do not claim absolute truth. Do not invent sources or publisher reputation.`
+Carefully read the entire article before scoring. Do not default to 0 — evaluate the article's specific claims and language against the evidence.
+
+Fields:
+- category: lowercase snake_case topic (e.g. politics, economy, sociology, technology, health, science)
+- misinformation_level: integer 0-100. Identify the article's specific factual claims and check them against the evidence sources. 0 = all checkable claims are supported by the evidence. Higher = claims that are false, unsupported, contradicted by the evidence, partially true, or decontextualized. If the evidence contradicts the article, score high. If the article makes no checkable factual claims (pure opinion), score low for misinformation but assess manipulation separately.
+- manipulation_level: integer 0-100. Assess loaded or emotional language, sensational or misleading headlines, framing, selective omission of relevant facts, stereotyping, and opinion presented as fact. Opinion pieces using loaded language score higher here EVEN WHEN their facts are accurate. 0 = neutral, straight reporting.
+- bias: integer -2 (far left), -1 (left), 0 (center), 1 (right), 2 (far right) describing the political leaning of the article's tone, or false when not politically applicable.
+
+Use the evidence sources to corroborate or contradict the article. Do not invent sources, facts, or publisher reputation. Do not claim absolute truth; score what the evidence supports.`
 
 type chatRequest struct {
 	Model          string         `json:"model"`
@@ -145,8 +149,11 @@ func (p *MistralProvider) Analyze(ctx context.Context, bundle EvidenceBundle) ([
 	for i, s := range bundle.Sources {
 		fmt.Fprintf(&sourcesText, "[Source %d] (%s) %s\n%s\n\n", i+1, s.Role, s.URL, s.Excerpt)
 	}
-	userContent := fmt.Sprintf("Article: %s\n\nArticle excerpt:\n%s\n\nEvidence sources:\n%s",
-		bundle.ArticleURL, bundle.ArticleExcerpt, sourcesText.String())
+	if sourcesText.Len() == 0 {
+		sourcesText.WriteString("(no independent evidence sources could be gathered)")
+	}
+	userContent := fmt.Sprintf("ARTICLE URL: %s\nARTICLE TITLE: %s\n\n=== FULL ARTICLE TEXT ===\n%s\n\n=== INDEPENDENT EVIDENCE SOURCES ON THIS TOPIC ===\n%s",
+		bundle.ArticleURL, bundle.ArticleTitle, bundle.ArticleExcerpt, sourcesText.String())
 
 	reqBody := chatRequest{
 		Model: p.Model,

@@ -257,14 +257,20 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		}
 	}
 
-	// Gather evidence: search, deduplicate, cap at MaxSourcesPerAnalysis.
-	// The query is a bounded excerpt, not the full article text.
+	// Gather evidence: search the article's TOPIC (title + leading content),
+	// filter to independent relevant articles, deduplicate, and cap.
 	emit("searching", map[string]any{})
-	query := truncate(classification.Text, 400)
+	query := buildSearchQuery(classification.Title, classification.Text)
 	candidates, err := p.Search.Search(ctx, query, analysisSourceSearchLimit())
 	if err != nil {
 		return fail(&infraError{fmt.Errorf("search: %w", err)})
 	}
+	// Keep only independent, topically relevant, article-type candidates so
+	// section pages and same-site subpages never become evidence.
+	candidates = sources.FilterCandidates(candidates, sources.FilterContext{
+		ArticleTitle:             classification.Title,
+		ArticleRegistrableDomain: registrable,
+	}, minEvidenceSources)
 	selected := sources.Select(canon.String(), canon.Hash, candidates, MaxSourcesPerAnalysis)
 	sources.AssignRoles(selected, host)
 
@@ -297,7 +303,6 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 				AnalysisID: a.ID, ArticleID: &articleID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
 				Position: sel.Position, FetchStatus: "fetched", ContentHash: &classification.ContentHash,
 				RetrievedAt: &now, UsedInDecision: true, EvidenceRole: sel.Role,
-				Excerpt: stringPtr(truncate(classification.Text, 500)),
 			})
 			fetched = append(fetched, fetchedSource{sel: sel, text: classification.Text, ok: true})
 			continue
@@ -323,7 +328,6 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 			AnalysisID: a.ID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
 			Position: sel.Position, FetchStatus: "fetched", ContentHash: &sclass.ContentHash,
 			RetrievedAt: &now, UsedInDecision: true, EvidenceRole: sel.Role,
-			Excerpt: stringPtr(truncate(sclass.Text, 500)),
 		})
 		fetched = append(fetched, fetchedSource{sel: sel, text: sclass.Text, ok: true})
 		emit("analyzing_sources", map[string]any{
@@ -337,7 +341,8 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 	emit("synthesizing", map[string]any{})
 	bundle := llm.EvidenceBundle{
 		ArticleURL:     canon.String(),
-		ArticleExcerpt: truncate(classification.Text, 4000),
+		ArticleTitle:   classification.Title,
+		ArticleExcerpt: truncate(classification.Text, maxArticleRunesForModel),
 		BundleHash:     articles.HashString(canon.Hash + classification.ContentHash),
 	}
 	for _, fs := range fetched {
@@ -348,7 +353,7 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 			continue
 		}
 		bundle.Sources = append(bundle.Sources, llm.EvidenceSource{
-			URL: fs.sel.URL, Excerpt: truncate(fs.text, 1000), Role: fs.sel.Role,
+			URL: fs.sel.URL, Excerpt: truncate(fs.text, maxSourceRunesForModel), Role: fs.sel.Role,
 		})
 	}
 
@@ -458,6 +463,30 @@ func (p *Pipeline) isDenied(ctx context.Context, domain *storage.Domain, registr
 }
 
 func analysisSourceSearchLimit() int { return MaxSourcesPerAnalysis + 20 }
+
+// minEvidenceSources is the number of independent relevant sources we aim to
+// keep after filtering before relaxing the relevance requirement.
+const minEvidenceSources = 3
+
+// Content budgets sent to the model. Large enough to capture the real article
+// body (SPA extractions run to tens of thousands of characters) while staying
+// within provider context limits.
+const (
+	maxArticleRunesForModel = 12000
+	maxSourceRunesForModel  = 1500
+)
+
+// buildSearchQuery builds a topic-focused search query from the article title
+// and its leading content, rather than the raw first bytes of the page (which
+// are usually navigation boilerplate).
+func buildSearchQuery(title, text string) string {
+	title = strings.TrimSpace(title)
+	// Lead with the title (strongest topic signal), then a bounded content
+	// excerpt for context.
+	lead := truncate(text, 300)
+	q := strings.TrimSpace(title + " " + lead)
+	return truncate(q, 500)
+}
 
 func hostOf(rawURL string) string {
 	c, err := articles.ParseAndCanonicalize(rawURL)

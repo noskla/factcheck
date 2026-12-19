@@ -2,11 +2,12 @@
 // state, rescan eligibility, source limits, and timestamps; the client never
 // computes cooldown eligibility itself.
 
+// Descriptions/quotes are intentionally not included: auto-extracted excerpts
+// were inaccurate and misrepresented the sources.
 export interface SourceDTO {
   url: string;
   role: "supporting" | "contradicting" | "context";
   fetch_status: string;
-  excerpt?: string;
   used_in_decision: boolean;
 }
 
