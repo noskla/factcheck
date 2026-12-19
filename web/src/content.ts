@@ -42,6 +42,23 @@ export const content = {
     failed: "Failed",
   } as Record<string, string>,
 
+  // Ordered analysis steps rendered as a vertical stepper. Steps appear as they
+  // are reached (progressive reveal): completed steps show a checkmark and the
+  // current step shows a spinner, like Mistral/ChatGPT. Keys match the backend
+  // progress-event `phase` values and are ordered as the pipeline emits them.
+  progressSteps: [
+    { key: "validating", label: "Validating URL" },
+    { key: "checking_reputation", label: "Checking domain reputation" },
+    { key: "classifying_page", label: "Classifying page" },
+    { key: "checking_access_policy", label: "Checking access policy" },
+    { key: "searching", label: "Searching for evidence" },
+    { key: "analyzing_sources", label: "Analyzing sources" },
+    { key: "synthesizing", label: "Synthesizing assessment" },
+  ] as ReadonlyArray<{ key: string; label: string }>,
+
+  progressStepDone: "completed",
+  progressStepActive: "in progress",
+
   sourcesTitle: "Evidence sources",
   publisherReputationTitle: "Publisher reputation (separate from article scores)",
   contentChanged: "The article content changed since the previous scan.",

@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
@@ -6,6 +6,38 @@ import { content } from "./content";
 import type { AnalysisResponse } from "./api";
 
 // --- Fetch mock helpers ---
+
+/** Minimal WebSocket mock that records instances and lets tests push events. */
+class MockWebSocket {
+  static instances: MockWebSocket[] = [];
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onopen: (() => void) | null = null;
+  readonly url: string;
+  closed = false;
+  constructor(url: string) {
+    this.url = url;
+    MockWebSocket.instances.push(this);
+  }
+  close() {
+    this.closed = true;
+  }
+  send() {}
+  /** Test helper: deliver a progress event to the app's onmessage handler. */
+  emit(event: unknown) {
+    this.onmessage?.({ data: JSON.stringify(event) });
+  }
+}
+
+function lastSocket(): MockWebSocket {
+  const s = MockWebSocket.instances[MockWebSocket.instances.length - 1];
+  if (!s) throw new Error("no WebSocket created");
+  return s;
+}
+
+function progressEvent(sequence: number, payload: Record<string, unknown>) {
+  return { type: "progress", analysis_id: "a-1", sequence, payload };
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -63,14 +95,8 @@ function mockFetchOnce(body: unknown, status = 200) {
 
 beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn());
-  // WebSocket is not exercised in these component tests.
-  vi.stubGlobal(
-    "WebSocket",
-    class {
-      close() {}
-      send() {}
-    },
-  );
+  MockWebSocket.instances = [];
+  vi.stubGlobal("WebSocket", MockWebSocket);
 });
 
 afterEach(() => {
@@ -371,6 +397,84 @@ describe("blocked and failed states", () => {
     await submitUrl();
     expect(await screen.findByText(content.failedTitle)).toBeInTheDocument();
     expect(screen.queryByText(content.rejectionTitle)).not.toBeInTheDocument();
+  });
+});
+
+describe("live progress stepper", () => {
+  const queuedResponse = {
+    status: "queued",
+    analysis_id: "a-1",
+    ticket: "t-1",
+    bias_applicable: false,
+    source_limit: 100,
+    rescan_cooldown_hours: 336,
+  };
+
+  async function submitAndConnect() {
+    mockFetchOnce(queuedResponse, 202);
+    const utils = render(<App />);
+    await submitUrl();
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0));
+    return { ws: lastSocket(), container: utils.container };
+  }
+
+  it("reveals steps progressively: done steps get a checkmark, the current step is active", async () => {
+    const { ws, container } = await submitAndConnect();
+
+    // First event: only the first step is revealed, as the active step.
+    act(() => ws.emit(progressEvent(1, { phase: "validating" })));
+    expect(await screen.findByText("Validating URL")).toBeInTheDocument();
+    expect(screen.queryByText("Checking domain reputation")).not.toBeInTheDocument();
+    expect(container.querySelectorAll(".step.done")).toHaveLength(0);
+    expect(container.querySelectorAll(".step.active")).toHaveLength(1);
+
+    // Advance: previous step becomes done (checkmark), next step appears active.
+    act(() => ws.emit(progressEvent(2, { phase: "checking_reputation" })));
+    expect(await screen.findByText("Checking domain reputation")).toBeInTheDocument();
+    const done = container.querySelectorAll(".step.done");
+    expect(done).toHaveLength(1);
+    expect(done[0].querySelector(".step-icon")?.textContent).toBe("✓");
+    expect(container.querySelectorAll(".step.active")).toHaveLength(1);
+    // Future steps are not revealed yet.
+    expect(screen.queryByText("Searching for evidence")).not.toBeInTheDocument();
+  });
+
+  it("shows live source count and host while analyzing sources", async () => {
+    const { ws, container } = await submitAndConnect();
+    act(() => ws.emit(progressEvent(1, { phase: "validating" })));
+    act(() =>
+      ws.emit(
+        progressEvent(2, {
+          phase: "analyzing_sources",
+          completed_sources: 3,
+          source_limit: 100,
+          current_source: { host: "example.org" },
+        }),
+      ),
+    );
+    expect(await screen.findByText("Analyzing sources")).toBeInTheDocument();
+    const detail = container.querySelector(".step.active .step-detail");
+    expect(detail?.textContent).toContain("3");
+    expect(detail?.textContent).toContain("100");
+    expect(detail?.textContent).toContain("example.org");
+  });
+
+  it("hides the whole stepper and shows the final assessment on completion", async () => {
+    const { ws, container } = await submitAndConnect();
+    act(() => ws.emit(progressEvent(1, { phase: "validating" })));
+    act(() => ws.emit(progressEvent(2, { phase: "synthesizing" })));
+    expect(await screen.findByText("Synthesizing assessment")).toBeInTheDocument();
+    expect(container.querySelector(".progress-steps")).not.toBeNull();
+
+    // Terminal event triggers an authoritative snapshot fetch of the result.
+    mockFetchOnce(successResponse({ status: "succeeded", analysis_id: "a-1" }));
+    act(() => ws.emit(progressEvent(3, { phase: "completed" })));
+
+    // The assessment replaces the progress UI entirely.
+    await screen.findByText(content.scoresTitle);
+    await waitFor(() => expect(container.querySelector(".progress-steps")).toBeNull());
+    expect(screen.queryByText("Synthesizing assessment")).not.toBeInTheDocument();
+    expect(screen.getByText("12/100")).toBeInTheDocument();
   });
 });
 

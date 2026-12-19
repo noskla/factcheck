@@ -129,27 +129,51 @@ export function RescanButton({
   );
 }
 
-/** Subtle progress: small spinner, current phase, source count. No fabricated
- * percentage when total work is unknown. Announced via aria-live="polite". */
+/** Step-by-step progress, like Mistral/ChatGPT: a vertical stepper where each
+ * reached step appears below the previous one. Completed steps show a
+ * checkmark, the current step shows a spinner with any live detail (source
+ * count / host). Future steps are not rendered until reached. The whole
+ * stepper is hidden once a terminal event arrives and the assessment shows.
+ * Announced via aria-live="polite". */
 export function ProgressView({ state }: { state: State }) {
-  const phase = state.progress?.phase ?? (state.phase === "queued" ? "validating" : undefined);
-  const phaseLabel = phase ? content.phaseLabels[phase] ?? phase : content.progressLabel;
+  const currentPhase = state.progress?.phase ?? "validating";
+  const foundIndex = content.progressSteps.findIndex((s) => s.key === currentPhase);
+  // Unknown/terminal phase: keep the last reached step rather than resetting.
+  const currentIndex = foundIndex === -1 ? content.progressSteps.length - 1 : foundIndex;
   const completed = state.progress?.completed_sources;
   const limit = state.progress?.source_limit ?? state.result?.source_limit;
   const host = state.progress?.current_source?.host;
 
+  // Progressive reveal: render steps up to and including the current one.
+  const visible = content.progressSteps.slice(0, currentIndex + 1);
+
   return (
     <section aria-live="polite" aria-label={content.progressLabel} className="progress">
-      <span className="spinner" aria-hidden="true" />
-      <span className="progress-phase">{phaseLabel}</span>
-      {typeof completed === "number" && (
-        <span className="progress-sources">
-          {" "}
-          — {completed}
-          {typeof limit === "number" ? ` / ${limit}` : ""} sources
-        </span>
-      )}
-      {host && <span className="progress-host"> ({host})</span>}
+      <ol className="progress-steps">
+        {visible.map((step, i) => {
+          const done = i < currentIndex;
+          const active = i === currentIndex;
+          return (
+            <li key={step.key} className={done ? "step done" : "step active"}>
+              <span className="step-icon" aria-hidden="true">
+                {done ? "✓" : <span className="spinner" />}
+              </span>
+              <span className="step-label">{step.label}</span>
+              {active && step.key === "analyzing_sources" && typeof completed === "number" && (
+                <span className="step-detail">
+                  {" "}
+                  — {completed}
+                  {typeof limit === "number" ? ` / ${limit}` : ""} sources
+                  {host ? ` (${host})` : ""}
+                </span>
+              )}
+              <span className="sr-only">
+                {done ? ` (${content.progressStepDone})` : ` (${content.progressStepActive})`}
+              </span>
+            </li>
+          );
+        })}
+      </ol>
     </section>
   );
 }

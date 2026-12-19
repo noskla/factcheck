@@ -110,16 +110,16 @@ export function reducer(state: State, event: Event): State {
       // Apply incoming sequence numbers idempotently; ignore duplicates.
       if (event.event.sequence <= state.lastSequence) return state;
       const p = event.event.payload;
-      const terminal = p.phase === "completed" || p.phase === "rejected" ||
-        p.phase === "blocked" || p.phase === "failed";
+      const phase = p.phase ?? "";
+      const terminal =
+        phase === "completed" || phase === "rejected" || phase === "blocked" || phase === "failed";
+      // Terminal events are applied via TERMINAL (authoritative snapshot fetch),
+      // so keep showing the last in-progress step until the result arrives
+      // instead of flashing a terminal label in the stepper.
       return {
         ...state,
-        phase: terminal ? state.phase : p.phase === "analyzing_sources" || p.phase === "synthesizing"
-          ? "running"
-          : state.phase === "queued"
-            ? "running"
-            : state.phase,
-        progress: p,
+        phase: terminal ? state.phase : state.phase === "queued" ? "running" : state.phase,
+        progress: terminal ? state.progress : p,
         lastSequence: event.event.sequence,
       };
     }
