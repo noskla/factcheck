@@ -33,3 +33,7 @@ test-results/
 
 # TypeScript build info
 *.tsbuildinfo
+
+# Editor swap files and local env variants (keep .env.example tracked)
+.env.*
+!.env.example
