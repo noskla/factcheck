@@ -154,7 +154,7 @@ describe("cached success", () => {
     expect(
       screen.getByRole("link", { name: "https://evidence-0.example.org/article/0" }),
     ).toBeInTheDocument();
-    // Publisher reputation separate from article scores.
+    // Publisher reputation shown as its own section.
     expect(screen.getByText(content.publisherReputationTitle)).toBeInTheDocument();
   });
 

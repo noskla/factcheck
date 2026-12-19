@@ -60,7 +60,7 @@ export const content = {
   progressStepActive: "in progress",
 
   sourcesTitle: "Evidence sources",
-  publisherReputationTitle: "Publisher reputation (separate from article scores)",
+  publisherReputationTitle: "Publisher reputation",
   publisherLeaningLabel: "Political leaning",
   publisherEvidenceLabel: "Source of this description",
   contentChanged: "The article content changed since the previous scan.",

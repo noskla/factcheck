@@ -198,32 +198,40 @@ button:disabled {
   text-decoration: underline;
 }
 
+/* Publisher reputation uses the same visual card style as "Why this
+   assessment" (.rationale): background fill, left accent border, radius and
+   padding — so the two read as the same kind of explanatory panel. */
 .publisher {
-  border: 1px dashed var(--border);
-  border-radius: 6px;
-  padding: 0.75rem;
+  background: var(--bg);
+  border-left: 3px solid var(--accent);
+  border-radius: 4px;
+  padding: 0.75rem 0.9rem;
   margin: 1rem 0;
 }
 
-.publisher h3,
+.publisher h3 {
+  margin: 0 0 0.35rem;
+  font-size: 0.95rem;
+}
+
 .sources h3 {
   margin-top: 0;
   font-size: 1rem;
 }
 
 .publisher-description {
-  margin: 0.25rem 0;
+  margin: 0;
   color: var(--fg);
 }
 
 .publisher-leaning {
-  margin: 0.25rem 0;
+  margin: 0.35rem 0 0;
   color: var(--muted);
   font-size: 0.9rem;
 }
 
 .publisher-evidence {
-  margin: 0.25rem 0 0;
+  margin: 0.35rem 0 0;
   font-size: 0.85rem;
 }
 
