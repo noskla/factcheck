@@ -175,6 +175,29 @@ button:disabled {
   margin: 0;
 }
 
+/* Long rationales are visually clamped; the full text stays in the DOM and
+   the toggle expands it. Never truncated with an ellipsis. */
+.rationale-text.clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.rationale-toggle {
+  background: none;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  padding: 0.35rem 0 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.rationale-toggle:hover {
+  text-decoration: underline;
+}
+
 .publisher {
   border: 1px dashed var(--border);
   border-radius: 6px;

@@ -2,6 +2,8 @@ package llm
 
 import (
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -87,6 +89,24 @@ func TestValidateResult(t *testing.T) {
 				tt.check(t, r)
 			}
 		})
+	}
+}
+
+func TestValidateResultKeepsFullRationale(t *testing.T) {
+	// A long rationale must be stored in full — never cut off with an
+	// ellipsis. The UI collapses long text behind a toggle instead.
+	long := strings.TrimSpace(strings.Repeat("The evidence is mixed and the framing is loaded. ", 20)) // >600 runes
+	raw := `{"category":"politics","misinformation_level":10,"manipulation_level":40,"bias":0,"rationale":` +
+		strconv.Quote(long) + `}`
+	r, err := ValidateResult([]byte(raw))
+	if err != nil {
+		t.Fatalf("long rationale must validate: %v", err)
+	}
+	if r.Rationale != long {
+		t.Fatalf("rationale was truncated: got %d runes, want %d", len([]rune(r.Rationale)), len([]rune(long)))
+	}
+	if strings.HasSuffix(r.Rationale, "…") || strings.HasSuffix(r.Rationale, "...") {
+		t.Fatal("rationale must never end with an ellipsis cutoff")
 	}
 }
 

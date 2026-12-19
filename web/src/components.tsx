@@ -175,6 +175,34 @@ function ScoreBar({ label, value, explanation }: { label: string; value: number;
   );
 }
 
+/** Long rationales are clamped to a few lines with a clickable toggle that
+ * expands to the full text — the reasoning is never cut off. Shorter
+ * rationales render in full with no toggle. */
+const RATIONALE_COLLAPSE_CHARS = 200;
+
+function Rationale({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const isLong = text.length > RATIONALE_COLLAPSE_CHARS;
+  const clamped = isLong && !expanded;
+  return (
+    <div className="rationale">
+      <h3>{content.rationaleTitle}</h3>
+      <p className={clamped ? "rationale-text clamped" : "rationale-text"}>{text}</p>
+      {isLong && (
+        <button
+          type="button"
+          className="rationale-toggle"
+          onClick={() => setExpanded((e) => !e)}
+          aria-expanded={expanded}
+        >
+          {expanded ? content.rationaleShowLess : content.rationaleShowMore}
+          <span aria-hidden="true">{expanded ? " ▲" : " ▼"}</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** Successful result: scores with explanations, original scan time, edit
  * disclaimer, sources, and publisher reputation kept separate. */
 export function ResultView({
@@ -224,12 +252,7 @@ export function ResultView({
       </p>
       <p className="score-explanation">{content.scoreExplanations.bias}</p>
 
-      {result.rationale && (
-        <div className="rationale">
-          <h3>{content.rationaleTitle}</h3>
-          <p>{result.rationale}</p>
-        </div>
-      )}
+      {result.rationale && <Rationale text={result.rationale} />}
 
       {result.publisher_leaning && (
         <aside className="publisher" aria-label={content.publisherReputationTitle}>

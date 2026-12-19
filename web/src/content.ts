@@ -48,6 +48,8 @@ export const content = {
 
   scoresTitle: "Assessment",
   rationaleTitle: "Why this assessment",
+  rationaleShowMore: "Show more",
+  rationaleShowLess: "Show less",
   misinformationLabel: "Misinformation level",
   manipulationLabel: "Manipulation level",
   biasLabel: "Political tone",

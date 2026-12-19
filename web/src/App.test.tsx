@@ -144,6 +144,39 @@ describe("cached success", () => {
     ).toBeInTheDocument();
   });
 
+  it("collapses a long rationale behind a show-more toggle and expands to the full text", async () => {
+    const longRationale = "The article makes several claims that are only partially supported. ".repeat(6).trim();
+    expect(longRationale.length).toBeGreaterThan(200);
+    mockFetchOnce(successResponse({ rationale: longRationale }));
+    render(<App />);
+    const user = userEvent.setup();
+    await submitUrl();
+
+    await screen.findByText(content.rationaleTitle);
+    // The FULL text is present (never cut off with an ellipsis).
+    expect(screen.getByText(longRationale)).toBeInTheDocument();
+
+    // Collapsed by default with a show-more toggle.
+    const toggle = screen.getByRole("button", { name: new RegExp(content.rationaleShowMore) });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    // Clicking expands to reveal all of it.
+    await user.click(toggle);
+    const less = await screen.findByRole("button", { name: new RegExp(content.rationaleShowLess) });
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(longRationale)).toBeInTheDocument();
+  });
+
+  it("does not show a toggle for a short rationale", async () => {
+    mockFetchOnce(successResponse({ rationale: "Short and complete rationale." }));
+    render(<App />);
+    await submitUrl();
+    await screen.findByText(content.rationaleTitle);
+    expect(
+      screen.queryByRole("button", { name: new RegExp(content.rationaleShowMore) }),
+    ).not.toBeInTheDocument();
+  });
+
   it("hides the rationale when the result has none (older analyses)", async () => {
     const { rationale: _omit, ...noRationale } = successResponse();
     mockFetchOnce(noRationale);

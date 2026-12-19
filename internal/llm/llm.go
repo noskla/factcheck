@@ -24,13 +24,10 @@ type Result struct {
 	BiasValue      *int
 	BiasApplicable bool
 	// Rationale is a short (1-2 sentence) explanation of why the scores were
-	// assigned, referencing the evidence.
+	// assigned, referencing the evidence. Stored in full — never cut off; the
+	// UI collapses long rationales behind an expand toggle instead.
 	Rationale string `json:"rationale"`
 }
-
-// maxRationaleRunes bounds the stored/displayed rationale to a short
-// explanation (roughly 1-2 sentences).
-const maxRationaleRunes = 600
 
 var categoryRegex = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`)
 
@@ -121,19 +118,11 @@ func ValidateResult(raw []byte) (*Result, error) {
 		return nil, fmt.Errorf("%w: unexpected type", ErrInvalidBias)
 	}
 
-	// rationale: required non-empty short explanation of the scores.
+	// rationale: required non-empty explanation of the scores. Stored in full
+	// (no truncation) so the complete reasoning is always available.
 	if wire.Rationale == nil || strings.TrimSpace(*wire.Rationale) == "" {
 		return nil, fmt.Errorf("%w: rationale is required", ErrInvalidRationale)
 	}
-	r.Rationale = truncateRunes(strings.TrimSpace(*wire.Rationale), maxRationaleRunes)
+	r.Rationale = strings.TrimSpace(*wire.Rationale)
 	return r, nil
-}
-
-// truncateRunes limits s to n runes, adding an ellipsis when truncated.
-func truncateRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n-1]) + "…"
 }
