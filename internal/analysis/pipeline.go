@@ -399,8 +399,9 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		return fail(&infraError{fmt.Errorf("llm after %d attempts: %w", maxAttempts, lastErr)})
 	}
 
-	// Persist result atomically with minute-precision scan timestamp.
-	emit("completed", map[string]any{})
+	// Persist result atomically with minute-precision scan timestamp, then emit
+	// the single terminal event so clients fetching the snapshot on "completed"
+	// always read the persisted result (no premature terminal signal).
 	scannedAt := TruncateMinute(clock.Now())
 	if err := storage.SetAnalysisSucceeded(ctx, p.DB, a.ID, scannedAt,
 		result.Category, result.MisinformationLevel, result.ManipulationLevel,

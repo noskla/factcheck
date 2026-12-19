@@ -204,31 +204,39 @@ func (s *apiServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-
-	// Bound message size, read/write deadlines, idle timeout.
 	conn.SetReadLimit(512)
-	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-	_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 
-	// Send a snapshot of recent events, then live events.
-	events, err := s.hub.Snapshot(r.Context(), ticket.AnalysisID, 0)
-	if err == nil {
+	// The worker runs in a separate process with its own in-memory hub, so
+	// events it emits never reach this process's hub subscribers. Every event
+	// is persisted to Postgres by AppendEvent, so stream events by polling the
+	// database — the shared source of truth — rather than the in-process hub.
+	writeEvent := func(e storage.AnalysisEvent) error {
+		envelope := map[string]any{
+			"type": e.EventType, "analysis_id": e.AnalysisID,
+			"sequence": e.Sequence, "payload": json.RawMessage(e.Payload),
+		}
+		raw, err := json.Marshal(envelope)
+		if err != nil {
+			return err
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		return conn.WriteMessage(websocket.TextMessage, raw)
+	}
+
+	// Send the snapshot of events so far, then stream new ones as they appear.
+	lastSeq := 0
+	if events, err := s.hub.Snapshot(r.Context(), ticket.AnalysisID, 0); err == nil {
 		for _, e := range events {
-			envelope := map[string]any{
-				"type": e.EventType, "analysis_id": e.AnalysisID,
-				"sequence": e.Sequence, "payload": json.RawMessage(e.Payload),
+			if e.Sequence > lastSeq {
+				lastSeq = e.Sequence
 			}
-			raw, _ := json.Marshal(envelope)
-			if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+			if err := writeEvent(e); err != nil {
 				return
 			}
 		}
 	}
 
-	ch, cancel := s.hub.Subscribe(ticket.AnalysisID, 64)
-	defer cancel()
-
-	// Pump live events until the client disconnects or the analysis is terminal.
+	// Detect client disconnect (close frame or TCP error).
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -238,17 +246,40 @@ func (s *apiServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+
+	// Poll for new events and keep the connection alive with pings. No read
+	// deadline is set: the browser sends no messages, so a fixed deadline would
+	// drop healthy idle connections mid-analysis. Dead clients are detected by
+	// the read goroutine and by failed writes/pings. The frontend closes the
+	// socket on a terminal event, which ends this loop via done.
+	poll := time.NewTicker(time.Second)
+	defer poll.Stop()
+	ping := time.NewTicker(25 * time.Second)
+	defer ping.Stop()
 	for {
 		select {
 		case <-done:
 			return
-		case msg, ok := <-ch:
-			if !ok {
+		case <-r.Context().Done():
+			return
+		case <-ping.C:
+			_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
-				return
+		case <-poll.C:
+			events, err := s.hub.Snapshot(r.Context(), ticket.AnalysisID, lastSeq)
+			if err != nil {
+				continue
+			}
+			for _, e := range events {
+				if e.Sequence <= lastSeq {
+					continue
+				}
+				lastSeq = e.Sequence
+				if err := writeEvent(e); err != nil {
+					return
+				}
 			}
 		}
 	}
