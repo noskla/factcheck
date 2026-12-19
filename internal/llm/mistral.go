@@ -144,12 +144,6 @@ func extractContent(raw json.RawMessage) (string, error) {
 // content for ValidateResult. Transient failures return an error so the
 // pipeline can apply its bounded retry.
 func (p *MistralProvider) Analyze(ctx context.Context, bundle EvidenceBundle) ([]byte, error) {
-	client := p.Client
-	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
-	}
-	base := strings.TrimRight(p.BaseURL, "/")
-
 	var sourcesText strings.Builder
 	for i, s := range bundle.Sources {
 		fmt.Fprintf(&sourcesText, "[Source %d] (%s) %s\n%s\n\n", i+1, s.Role, s.URL, s.Excerpt)
@@ -159,22 +153,75 @@ func (p *MistralProvider) Analyze(ctx context.Context, bundle EvidenceBundle) ([
 	}
 	userContent := fmt.Sprintf("ARTICLE URL: %s\nARTICLE TITLE: %s\n\n=== FULL ARTICLE TEXT ===\n%s\n\n=== INDEPENDENT EVIDENCE SOURCES ON THIS TOPIC ===\n%s",
 		bundle.ArticleURL, bundle.ArticleTitle, bundle.ArticleExcerpt, sourcesText.String())
+	return p.chat(ctx, systemPrompt, userContent, map[string]any{
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name":   "factcheck_result",
+			"strict": true,
+			"schema": resultSchema,
+		},
+	})
+}
+
+// publisherSchema is the strict JSON schema for a grounded publisher summary.
+var publisherSchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"description": map[string]any{
+			"type":        "string",
+			"description": "One sentence describing what this publisher is (e.g. who runs it, its country, its nature), grounded ONLY in the evidence text.",
+		},
+		"leaning": map[string]any{
+			"type": "string",
+			"enum": []any{"left", "center", "right", "unknown", "conflicting"},
+		},
+	},
+	"required":             []string{"description", "leaning"},
+	"additionalProperties": false,
+}
+
+// publisherSystemPrompt instructs the model to ground the summary strictly in
+// the provided evidence and to admit uncertainty rather than invent (PLAN.md
+// §5.4: never invent a publisher reputation without supporting evidence).
+const publisherSystemPrompt = `You describe a news publisher based ONLY on the evidence text provided about it. Produce ONLY a single JSON object, no markdown, no commentary.
+
+Fields:
+- description: exactly ONE sentence stating what this publisher is — who owns/runs it, its country, and its nature (e.g. "Source associated with the Ukrainian government", "Independent US regional news outlet"). Use ONLY facts present in the evidence text. If the evidence does not describe the publisher, write "Unknown publisher".
+- leaning: the publisher's political leaning as "left", "center", or "right" ONLY if the evidence clearly states it; otherwise "unknown". Use "conflicting" if the evidence gives contradictory leanings.
+
+Never invent facts, ownership, or reputation not present in the evidence text. When unsure, prefer "unknown".`
+
+// SummarizePublisher returns raw JSON for a grounded one-sentence publisher
+// description + leaning, derived only from the supplied evidence text.
+func (p *MistralProvider) SummarizePublisher(ctx context.Context, domain, evidenceText string) ([]byte, error) {
+	user := fmt.Sprintf("PUBLISHER DOMAIN: %s\n\n=== EVIDENCE TEXT ABOUT THE PUBLISHER ===\n%s", domain, evidenceText)
+	return p.chat(ctx, publisherSystemPrompt, user, map[string]any{
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name":   "publisher_summary",
+			"strict": true,
+			"schema": publisherSchema,
+		},
+	})
+}
+
+// chat performs one structured chat-completion call and returns the raw
+// message content. Shared by Analyze and SummarizePublisher.
+func (p *MistralProvider) chat(ctx context.Context, system, user string, responseFormat map[string]any) ([]byte, error) {
+	client := p.Client
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	base := strings.TrimRight(p.BaseURL, "/")
 
 	reqBody := chatRequest{
 		Model: p.Model,
 		Messages: []chatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userContent},
+			{Role: "system", Content: system},
+			{Role: "user", Content: user},
 		},
-		ResponseFormat: map[string]any{
-			"type": "json_schema",
-			"json_schema": map[string]any{
-				"name":   "factcheck_result",
-				"strict": true,
-				"schema": resultSchema,
-			},
-		},
-		Temperature: 0,
+		ResponseFormat: responseFormat,
+		Temperature:    0,
 	}
 	raw, err := json.Marshal(reqBody)
 	if err != nil {

@@ -278,10 +278,29 @@ export function ResultView({
 
       {result.rationale && <Rationale text={result.rationale} />}
 
-      {result.publisher_leaning && (
+      {(result.publisher_description ||
+        (result.publisher_leaning && result.publisher_leaning !== "unknown")) && (
         <aside className="publisher" aria-label={content.publisherReputationTitle}>
           <h3>{content.publisherReputationTitle}</h3>
-          <p>{result.publisher_leaning}</p>
+          {result.publisher_description && (
+            <p className="publisher-description">{result.publisher_description}</p>
+          )}
+          {result.publisher_leaning !== "unknown" && (
+            <p className="publisher-leaning">
+              <strong>{content.publisherLeaningLabel}:</strong> {result.publisher_leaning}
+            </p>
+          )}
+          {result.publisher_evidence_url && (
+            <p className="publisher-evidence">
+              <a
+                href={result.publisher_evidence_url}
+                rel="noopener noreferrer nofollow"
+                target="_blank"
+              >
+                {content.publisherEvidenceLabel}
+              </a>
+            </p>
+          )}
         </aside>
       )}
 

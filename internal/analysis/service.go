@@ -49,6 +49,11 @@ type SubmitResponse struct {
 	RescanCooldownHours int         `json:"rescan_cooldown_hours"`
 	Sources             []SourceDTO `json:"sources,omitempty"`
 	PublisherLeaning    string      `json:"publisher_leaning,omitempty"`
+	// Grounded publisher-reputation research (PLAN.md §5.4): a one-sentence
+	// description of the publisher and the evidence source it is based on.
+	PublisherDescription string `json:"publisher_description,omitempty"`
+	PublisherEvidenceURL string `json:"publisher_evidence_url,omitempty"`
+	PublisherConfidence  string `json:"publisher_confidence,omitempty"`
 	ContentChanged      bool        `json:"content_changed,omitempty"`
 }
 
@@ -159,9 +164,7 @@ func (s *Service) GetAnalysis(ctx context.Context, id string) (*SubmitResponse, 
 				UsedInDecision: src.UsedInDecision,
 			})
 		}
-		if domain, err := storage.GetDomainByHost(ctx, s.DB, hostOfAnalysis(a)); err == nil {
-			resp.PublisherLeaning = domain.PublisherLeaning
-		}
+		s.attachPublisher(ctx, resp, a)
 	case "rejected":
 		resp.RejectionReason = a.RejectionReason
 		resp.RejectionMessage = a.RejectionMessage
@@ -330,7 +333,22 @@ func (s *Service) cachedSuccessResponse(ctx context.Context, a *storage.Analysis
 			resp.ContentChanged = true
 		}
 	}
+	s.attachPublisher(ctx, resp, a)
 	return resp
+}
+
+// attachPublisher copies the domain's grounded publisher-reputation research
+// (description, leaning, evidence URL, confidence) onto the response, kept
+// separate from article-level scores. Missing domain data leaves fields empty.
+func (s *Service) attachPublisher(ctx context.Context, resp *SubmitResponse, a *storage.Analysis) {
+	domain, err := storage.GetDomainByHost(ctx, s.DB, hostOfAnalysis(a))
+	if err != nil {
+		return
+	}
+	resp.PublisherLeaning = domain.PublisherLeaning
+	resp.PublisherDescription = domain.PublisherDescription
+	resp.PublisherEvidenceURL = domain.PublisherEvidenceURL
+	resp.PublisherConfidence = domain.PublisherConfidence
 }
 
 func (s *Service) cachedRejectionResponse(r *storage.URLRejection) *SubmitResponse {

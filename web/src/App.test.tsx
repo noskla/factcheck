@@ -212,6 +212,31 @@ describe("cached success", () => {
     expect(screen.queryByText(content.rationaleTitle)).not.toBeInTheDocument();
   });
 
+  it("shows the grounded publisher description with its evidence source", async () => {
+    mockFetchOnce(
+      successResponse({
+        publisher_leaning: "unknown",
+        publisher_description: "United24 Media is a Ukrainian government-run platform.",
+        publisher_evidence_url: "https://en.wikipedia.org/wiki/United24_Media",
+        publisher_confidence: "high",
+      }),
+    );
+    render(<App />);
+    await submitUrl();
+
+    // The one-sentence description is shown...
+    expect(
+      await screen.findByText("United24 Media is a Ukrainian government-run platform."),
+    ).toBeInTheDocument();
+    // ...with a link to the evidence it is grounded in.
+    expect(screen.getByRole("link", { name: content.publisherEvidenceLabel })).toHaveAttribute(
+      "href",
+      "https://en.wikipedia.org/wiki/United24_Media",
+    );
+    // A bare "unknown" leaning is not shown when a description exists.
+    expect(screen.queryByText(content.publisherLeaningLabel)).not.toBeInTheDocument();
+  });
+
   it("renders untrusted values as text, never HTML", async () => {
     mockFetchOnce(
       successResponse({ category: '<img src=x onerror="window.__xss=1">' }),

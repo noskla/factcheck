@@ -877,3 +877,57 @@ func TestIntegration_ContentDedupSkipsMirrors(t *testing.T) {
 		t.Fatalf("distinct fetched sources = %d, want 3 (article + 2 unique)", len(seen))
 	}
 }
+
+func TestIntegration_PublisherResearchCachedPerDomain(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url1 := "https://news.example.com/article/pub1"
+	url2 := "https://news.example.com/article/pub2" // same domain, different article
+	h.fetcher.setDoc(url1, 200, "text/html", articleBody)
+	h.fetcher.setDoc(url2, 200, "text/html", articleBody)
+
+	// First analysis on the domain researches the publisher exactly once.
+	h.submit(ctx, url1)
+	done := h.runNextJob(ctx)
+	if done.Status != "succeeded" {
+		t.Fatalf("status = %q", done.Status)
+	}
+	if h.publisher.Calls != 1 {
+		t.Fatalf("publisher research calls = %d, want 1 after first analysis", h.publisher.Calls)
+	}
+
+	// The full grounded result is persisted on the domain row.
+	dom, err := storage.GetDomainByHost(ctx, h.db, "news.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dom.PublisherCheckedAt == nil {
+		t.Fatal("publisher_checked_at not set after research")
+	}
+	if dom.PublisherDescription == "" {
+		t.Fatal("publisher description not persisted")
+	}
+	if dom.PublisherLeaning != "center" {
+		t.Fatalf("publisher leaning = %q, want center", dom.PublisherLeaning)
+	}
+
+	// The response exposes the description and leaning.
+	resp, _, err := h.service.GetAnalysis(ctx, done.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.PublisherDescription == "" || resp.PublisherLeaning != "center" {
+		t.Fatalf("response publisher fields missing: desc=%q leaning=%q",
+			resp.PublisherDescription, resp.PublisherLeaning)
+	}
+
+	// A second analysis on the SAME domain reuses the cached research.
+	h.submit(ctx, url2)
+	done2 := h.runNextJob(ctx)
+	if done2.Status != "succeeded" {
+		t.Fatalf("second status = %q", done2.Status)
+	}
+	if h.publisher.Calls != 1 {
+		t.Fatalf("publisher re-researched on same domain: calls = %d, want 1", h.publisher.Calls)
+	}
+}

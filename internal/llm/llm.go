@@ -61,6 +61,56 @@ type EvidenceSource struct {
 type Provider interface {
 	// Analyze calls the model with the evidence bundle and returns raw JSON bytes.
 	Analyze(ctx context.Context, bundle EvidenceBundle) ([]byte, error)
+	// SummarizePublisher returns raw JSON for a grounded one-sentence publisher
+	// description + leaning, derived ONLY from the provided evidence text.
+	SummarizePublisher(ctx context.Context, domain, evidenceText string) ([]byte, error)
+}
+
+// PublisherSummary is a grounded one-sentence description of a publisher plus
+// its political leaning, produced only from supplied evidence text (PLAN.md
+// §5.4: the model must never invent a reputation without supporting evidence).
+type PublisherSummary struct {
+	Description string `json:"description"`
+	Leaning     string `json:"leaning"`
+}
+
+// publisherLeaningValues are the allowed political-leaning labels.
+var publisherLeaningValues = map[string]bool{
+	"left": true, "center": true, "right": true, "unknown": true, "conflicting": true,
+}
+
+var ErrInvalidPublisherSummary = errors.New("invalid publisher summary")
+
+// ValidatePublisherSummary strictly decodes and validates raw model output for
+// a publisher summary. Unknown fields are rejected; the leaning must be a
+// known label and the description must be non-empty.
+func ValidatePublisherSummary(raw []byte) (*PublisherSummary, error) {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	var wire struct {
+		Description *string `json:"description"`
+		Leaning     *string `json:"leaning"`
+	}
+	if err := dec.Decode(&wire); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPublisherSummary, err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("%w: trailing data", ErrInvalidPublisherSummary)
+	}
+	if wire.Description == nil || strings.TrimSpace(*wire.Description) == "" {
+		return nil, fmt.Errorf("%w: description is required", ErrInvalidPublisherSummary)
+	}
+	leaning := ""
+	if wire.Leaning != nil {
+		leaning = strings.ToLower(strings.TrimSpace(*wire.Leaning))
+	}
+	if !publisherLeaningValues[leaning] {
+		return nil, fmt.Errorf("%w: leaning %q", ErrInvalidPublisherSummary, leaning)
+	}
+	return &PublisherSummary{
+		Description: strings.TrimSpace(*wire.Description),
+		Leaning:     leaning,
+	}, nil
 }
 
 // ValidateResult strictly decodes and validates raw Mistral output. Unknown

@@ -14,6 +14,15 @@ var ErrNotFound = errors.New("not found")
 
 // --- Domains ---
 
+// domainColumns is the single canonical column list for domain rows, in the
+// exact order scanDomain scans them. All domain SELECT/RETURNING clauses use
+// it so the queries and the scanner cannot drift apart.
+const domainColumns = `id, canonical_host, registrable_domain, reputation_verdict,
+	reputation_score, reputation_checked_at, consent_state, blacklist_reason,
+	blacklisted_at, policy_version, publisher_leaning, publisher_description,
+	publisher_evidence_url, publisher_provider, publisher_confidence,
+	publisher_checked_at, created_at, updated_at`
+
 // GetOrCreateDomain returns the permanent domain row for host, creating it
 // with consent_state 'unknown' on first sight.
 func GetOrCreateDomain(ctx context.Context, db *sql.DB, host, registrable string) (*Domain, error) {
@@ -22,10 +31,7 @@ func GetOrCreateDomain(ctx context.Context, db *sql.DB, host, registrable string
 		INSERT INTO domains (id, canonical_host, registrable_domain)
 		VALUES ($1, $2, $3)
 		ON CONFLICT (canonical_host) DO UPDATE SET updated_at = domains.updated_at
-		RETURNING id, canonical_host, registrable_domain, reputation_verdict,
-			reputation_score, reputation_checked_at, consent_state, blacklist_reason,
-			blacklisted_at, policy_version, publisher_leaning, created_at, updated_at`,
-		id, host, registrable)
+		RETURNING `+domainColumns, id, host, registrable)
 	d, err := scanDomain(row)
 	if err != nil {
 		return nil, fmt.Errorf("get or create domain: %w", err)
@@ -36,9 +42,7 @@ func GetOrCreateDomain(ctx context.Context, db *sql.DB, host, registrable string
 // GetDomainByHost returns the domain row or ErrNotFound.
 func GetDomainByHost(ctx context.Context, db *sql.DB, host string) (*Domain, error) {
 	row := db.QueryRowContext(ctx, `
-		SELECT id, canonical_host, registrable_domain, reputation_verdict,
-			reputation_score, reputation_checked_at, consent_state, blacklist_reason,
-			blacklisted_at, policy_version, publisher_leaning, created_at, updated_at
+		SELECT `+domainColumns+`
 		FROM domains WHERE canonical_host = $1`, host)
 	d, err := scanDomain(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -54,9 +58,7 @@ func GetDomainByHost(ctx context.Context, db *sql.DB, host string) (*Domain, err
 // used to enforce registrable-domain-level blacklists across subdomains.
 func GetDomainByRegistrable(ctx context.Context, db *sql.DB, registrable string) (*Domain, error) {
 	row := db.QueryRowContext(ctx, `
-		SELECT id, canonical_host, registrable_domain, reputation_verdict,
-			reputation_score, reputation_checked_at, consent_state, blacklist_reason,
-			blacklisted_at, policy_version, publisher_leaning, created_at, updated_at
+		SELECT `+domainColumns+`
 		FROM domains WHERE registrable_domain = $1 AND consent_state = 'denied'
 		LIMIT 1`, registrable)
 	d, err := scanDomain(row)
@@ -73,7 +75,9 @@ func scanDomain(row *sql.Row) (*Domain, error) {
 	var d Domain
 	err := row.Scan(&d.ID, &d.CanonicalHost, &d.RegistrableDomain, &d.ReputationVerdict,
 		&d.ReputationScore, &d.ReputationCheckedAt, &d.ConsentState, &d.BlacklistReason,
-		&d.BlacklistedAt, &d.PolicyVersion, &d.PublisherLeaning, &d.CreatedAt, &d.UpdatedAt)
+		&d.BlacklistedAt, &d.PolicyVersion, &d.PublisherLeaning, &d.PublisherDescription,
+		&d.PublisherEvidenceURL, &d.PublisherProvider, &d.PublisherConfidence,
+		&d.PublisherCheckedAt, &d.CreatedAt, &d.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -114,13 +118,40 @@ func RecordPolicyObservation(ctx context.Context, db *sql.DB, domainID, directiv
 	return err
 }
 
-// SetPublisherLeaning stores the publisher-reputation summary, kept separate
-// from article-level scores.
-func SetPublisherLeaning(ctx context.Context, db *sql.DB, domainID, leaning string) error {
+// PublisherReputation is the full grounded publisher-reputation research
+// stored per domain (PLAN.md §5.4): a one-sentence description, the political
+// leaning label, the evidence source, provider, and confidence.
+type PublisherReputation struct {
+	Description  string
+	Leaning      string
+	EvidenceURL  string
+	Provider     string
+	Confidence   string
+	CheckedAt    time.Time
+}
+
+// SetPublisherReputation stores the full grounded publisher-reputation
+// research for a domain, kept separate from article-level scores. CheckedAt
+// records when the research ran so it is not repeated on every analysis.
+func SetPublisherReputation(ctx context.Context, db *sql.DB, domainID string, rep PublisherReputation) error {
 	_, err := db.ExecContext(ctx, `
-		UPDATE domains SET publisher_leaning = $2, updated_at = now() WHERE id = $1`,
-		domainID, leaning)
+		UPDATE domains SET publisher_description = $2, publisher_leaning = $3,
+			publisher_evidence_url = $4, publisher_provider = $5,
+			publisher_confidence = $6, publisher_checked_at = $7, updated_at = now()
+		WHERE id = $1`,
+		domainID, rep.Description, rep.Leaning, rep.EvidenceURL, rep.Provider,
+		rep.Confidence, rep.CheckedAt)
 	return err
+}
+
+// PublisherResearchDue reports whether a domain's publisher reputation should
+// be (re)researched: never researched before, or the stored research is older
+// than maxAge. An empty description means the last research found no evidence.
+func PublisherResearchDue(d *Domain, now time.Time, maxAge time.Duration) bool {
+	if d.PublisherCheckedAt == nil {
+		return true
+	}
+	return now.Sub(*d.PublisherCheckedAt) > maxAge
 }
 
 // --- Articles ---

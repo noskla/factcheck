@@ -61,6 +61,8 @@ export const content = {
 
   sourcesTitle: "Evidence sources",
   publisherReputationTitle: "Publisher reputation (separate from article scores)",
+  publisherLeaningLabel: "Political leaning",
+  publisherEvidenceLabel: "Source of this description",
   contentChanged: "The article content changed since the previous scan.",
 
   scoresTitle: "Assessment",

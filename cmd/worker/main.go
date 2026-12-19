@@ -100,8 +100,6 @@ func main() {
 			allowUnknownReputation = true
 			logger.Warn("SECURITY WARNING: URLSCAN_IO_API_KEY is not set; dev fail-open reputation is ENABLED. Do not use in production.")
 		}
-		// No publisher-reputation provider configured: display unknown.
-		pubProvider = reputation.UnknownPublisher{}
 		logger.Info("using real providers (Mistral + Staan.AI)")
 	}
 
@@ -115,6 +113,14 @@ func main() {
 		return d.ConsentState == "denied"
 	}
 	fetcherInstance := fetcher.NewFetcher(fetcher.NewNetResolver(), fetcher.WithBlockHost(blockHost))
+
+	if !useFakes {
+		// Research publisher reputation online on a domain's first appearance,
+		// grounded in fetched evidence (PLAN.md §5.4). Composes the same search,
+		// fetch, and LLM providers the pipeline uses.
+		pubProvider = analysis.NewResearchPublisher(searchProvider, fetcherInstance, llmProvider)
+		logger.Info("publisher reputation research enabled")
+	}
 
 	hub := ws.NewHub(db)
 	pipeline := &analysis.Pipeline{

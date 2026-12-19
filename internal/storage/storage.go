@@ -110,8 +110,16 @@ type Domain struct {
 	BlacklistedAt       *time.Time
 	PolicyVersion       int
 	PublisherLeaning    string
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	// Grounded publisher-reputation research (PLAN.md §5.4): a one-sentence
+	// description, its evidence source, provider, confidence, and when it was
+	// last researched. Nullable until a domain is first researched.
+	PublisherDescription string
+	PublisherEvidenceURL string
+	PublisherProvider    string
+	PublisherConfidence  string
+	PublisherCheckedAt   *time.Time
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
 }
 
 type Analysis struct {

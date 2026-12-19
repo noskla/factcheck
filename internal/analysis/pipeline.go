@@ -259,11 +259,21 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		}
 	}
 
-	// Publisher reputation: separate metadata, never article scores.
+	// Publisher reputation: separate metadata, never article scores. Research
+	// runs only when due (first appearance or stale) and is then cached on the
+	// domain row, so it is not repeated on every analysis. The full grounded
+	// result (description, leaning, evidence URL, confidence) is persisted.
 	emit("checking_access_policy", map[string]any{"host": host})
-	if p.Publisher != nil {
+	if p.Publisher != nil && storage.PublisherResearchDue(domain, clock.Now(), publisherResearchMaxAge) {
 		if leaning, err := p.Publisher.LookupPublisher(ctx, registrable); err == nil {
-			_ = storage.SetPublisherLeaning(ctx, p.DB, domain.ID, leaning.Label)
+			_ = storage.SetPublisherReputation(ctx, p.DB, domain.ID, storage.PublisherReputation{
+				Description: leaning.Rationale,
+				Leaning:     leaning.Label,
+				EvidenceURL: leaning.EvidenceURL,
+				Provider:    leaning.Provider,
+				Confidence:  leaning.Confidence,
+				CheckedAt:   clock.Now(),
+			})
 		}
 	}
 
@@ -499,6 +509,11 @@ func textFingerprint(text string) string {
 // minEvidenceSources is the number of independent relevant sources we aim to
 // keep after filtering before relaxing the relevance requirement.
 const minEvidenceSources = 3
+
+// publisherResearchMaxAge is how long a domain's grounded publisher-reputation
+// research stays cached before it is re-researched. Research runs on a domain's
+// first appearance and then at most this often.
+const publisherResearchMaxAge = 30 * 24 * time.Hour
 
 // Content budgets sent to the model. Large enough to capture the real article
 // body (SPA extractions run to tens of thousands of characters) while staying

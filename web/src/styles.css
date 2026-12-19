@@ -211,6 +211,27 @@ button:disabled {
   font-size: 1rem;
 }
 
+.publisher-description {
+  margin: 0.25rem 0;
+  color: var(--fg);
+}
+
+.publisher-leaning {
+  margin: 0.25rem 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.publisher-evidence {
+  margin: 0.25rem 0 0;
+  font-size: 0.85rem;
+}
+
+.publisher-evidence a {
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+
 .sources li {
   margin-bottom: 0.5rem;
   overflow-wrap: anywhere;
