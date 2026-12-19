@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -225,5 +226,97 @@ func TestClassifyPageListingPage(t *testing.T) {
 	}
 	if !strings.Contains(got.Detail, "link text ratio") {
 		t.Fatalf("listing rejection must explain the measured ratio, got detail %q", got.Detail)
+	}
+}
+
+// TestClassifyPageArticleDeclarationOverridesListingHeuristic is the
+// regression test for the CTV News false positive: a real article declaring
+// og:type=article + JSON-LD NewsArticle with thousands of runes of extracted
+// prose was rejected as not_an_article because the SPA chrome's promo links
+// pushed the raw-HTML link text ratio to 0.92 (over the 0.60 threshold).
+// Explicit article declarations must override the link-ratio heuristic.
+func TestClassifyPageArticleDeclarationOverridesListingHeuristic(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`<html><head><title>Trump says he will meet Kim</title>`)
+	b.WriteString(`<meta property="og:type" content="article">`)
+	b.WriteString(`<script type="application/ld+json">{"@type":"NewsArticle","headline":"Trump says he will meet Kim","articleBody":"`)
+	b.WriteString(strings.Repeat("Real article prose with verified facts about current events. ", 12))
+	b.WriteString(`"}</script></head><body>`)
+	// Promo-card chrome: many links whose text dominates the raw HTML,
+	// like the related-article cards on SPA news sites.
+	for i := 0; i < 40; i++ {
+		b.WriteString(`<div class="promo"><a href="/world/article/x">Related headline text number `)
+		b.WriteString(fmt.Sprint(i))
+		b.WriteString(` with many more words</a></div>`)
+	}
+	b.WriteString(`</body></html>`)
+
+	d := doc(200, "text/html", b.String())
+	// Sanity: without the declaration the same chrome IS a listing.
+	if listing, _ := listingSignal(d); !listing {
+		t.Fatal("fixture must trip the link-ratio listing heuristic")
+	}
+	got := ClassifyPage(d)
+	if !got.IsArticle {
+		t.Fatalf("article-declared page with link-heavy chrome must be accepted, got reason=%q detail=%q",
+			got.Reason, got.Detail)
+	}
+	if len([]rune(got.Text)) < minProseRunes {
+		t.Fatalf("accepted article must carry its prose, got %d runes", len([]rune(got.Text)))
+	}
+}
+
+func TestClassifyPageArticleDeclaredHeuristicGating(t *testing.T) {
+	links := func() string {
+		var b strings.Builder
+		for i := 0; i < 40; i++ {
+			b.WriteString(`<div><a href="/x">Related headline text with many words </a></div>`)
+		}
+		return b.String()
+	}
+	tests := []struct {
+		name        string
+		doc         *fetcher.Document
+		wantReason  string
+		wantArticle bool
+	}{
+		{
+			// Article-declared but unreadable: the honest reason is
+			// unprocessable (no prose), not not_an_article — the listing
+			// heuristic must not fire on an explicit article declaration.
+			name: "article-declared link-heavy page without prose is unprocessable",
+			doc: doc(200, "text/html", `<html><head><meta property="og:type" content="article"></head><body>`+
+				links()+`<article>hi</article></body></html>`),
+			wantReason: ReasonUnprocessable,
+		},
+		{
+			// Title heuristics are likewise overridden by an explicit
+			// article declaration: real headlines can contain words like
+			// "error" or "404".
+			name: "article-declared page with error in headline accepted",
+			doc: doc(200, "text/html", `<html><head><title>How to fix the 404 error in your browser</title>`+
+				`<meta property="og:type" content="article"></head><body><article>`+
+				strings.Repeat("Real article text with verified facts. ", 40)+
+				`</article></body></html>`),
+			wantArticle: true,
+		},
+		{
+			// Without any declaration the same title still rejects.
+			name: "undeclared page with error in title still rejected",
+			doc: doc(200, "text/html", `<html><head><title>How to fix the 404 error</title></head><body>`+
+				strings.Repeat("Real article text with verified facts. ", 40)+`</body></html>`),
+			wantReason: ReasonNotAnArticle,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ClassifyPage(tt.doc)
+			if got.Reason != tt.wantReason {
+				t.Fatalf("reason = %q, want %q (detail %q)", got.Reason, tt.wantReason, got.Detail)
+			}
+			if got.IsArticle != tt.wantArticle {
+				t.Fatalf("IsArticle = %v, want %v", got.IsArticle, tt.wantArticle)
+			}
+		})
 	}
 }

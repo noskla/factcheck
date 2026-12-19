@@ -91,20 +91,32 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 	// Article-ish declarations always win on conflict (Wikipedia articles
 	// declare og:type=website alongside JSON-LD Article). The absence of
 	// declarations changes nothing: heuristics below still decide.
+	//
+	// An explicit article declaration also overrides the heuristic
+	// rejections below (title signals, link-ratio listing heuristic):
+	// SPA news sites declare og:type=article / JSON-LD NewsArticle while
+	// their raw HTML carries large amounts of navigation and promo-card
+	// link text (CTV News measured a 0.92 link ratio on a real article
+	// with 6.7k runes of prose). Hard checks — HTTP status, paywall,
+	// binary content types, and the prose minimum — always apply.
 	ogType, jsonldTypes := declaredPageTypes(doc)
-	if !isArticleTypeDeclared(ogType, jsonldTypes) && isNonArticleTypeDeclared(ogType, jsonldTypes) {
+	articleDeclared := isArticleTypeDeclared(ogType, jsonldTypes)
+	if !articleDeclared && isNonArticleTypeDeclared(ogType, jsonldTypes) {
 		return Classification{Reason: ReasonNotAnArticle, Title: content.Title, Detail: declaredTypesDetail(ogType, jsonldTypes)}
 	}
-	if sig := nonArticleSignal(doc, content.Title); sig != "" {
+	if sig := nonArticleSignal(doc, content.Title, articleDeclared); sig != "" {
 		return Classification{Reason: ReasonNotAnArticle, Title: content.Title, Detail: sig}
 	}
 	// Require a substantial body of real prose. Boilerplate-only pages
 	// (navigation, listings) fall below this and are rejected rather than
-	// mis-analyzed.
+	// mis-analyzed. An article declaration never waives this: without
+	// readable text there is nothing to analyze.
 	proseRunes := len([]rune(strings.TrimSpace(text)))
 	if len(bytes.TrimSpace(doc.Body)) == 0 || proseRunes < minProseRunes {
-		if listing, sig := listingSignal(doc); listing {
-			return Classification{Reason: ReasonNotAnArticle, Title: content.Title, Detail: sig}
+		if !articleDeclared {
+			if listing, sig := listingSignal(doc); listing {
+				return Classification{Reason: ReasonNotAnArticle, Title: content.Title, Detail: sig}
+			}
 		}
 		detail := fmt.Sprintf("extracted prose %d runes below minimum %d", proseRunes, minProseRunes)
 		if len(bytes.TrimSpace(doc.Body)) == 0 {
@@ -112,8 +124,10 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 		}
 		return Classification{Reason: ReasonUnprocessable, Title: content.Title, Detail: detail}
 	}
-	if listing, sig := listingSignal(doc); listing {
-		return Classification{Reason: ReasonNotAnArticle, Title: content.Title, Detail: sig}
+	if !articleDeclared {
+		if listing, sig := listingSignal(doc); listing {
+			return Classification{Reason: ReasonNotAnArticle, Title: content.Title, Detail: sig}
+		}
 	}
 	return Classification{
 		IsArticle:   true,
@@ -256,13 +270,17 @@ func paywallSignal(doc *fetcher.Document, visibleText string) string {
 }
 
 // nonArticleSignal returns a short description when the page is clearly not
-// an article by title or content type ("" otherwise).
-func nonArticleSignal(doc *fetcher.Document, title string) string {
-	lower := strings.ToLower(title)
-	nonArticleTitles := []string{"login", "sign in", "search results", "404", "not found", "error"}
-	for _, t := range nonArticleTitles {
-		if strings.Contains(lower, t) {
-			return fmt.Sprintf("page title matches non-article signal %q", t)
+// an article by title or content type ("" otherwise). Title heuristics are
+// skipped when the page explicitly declares itself an article (see
+// ClassifyPage); the content-type check is a hard check and always applies.
+func nonArticleSignal(doc *fetcher.Document, title string, articleDeclared bool) string {
+	if !articleDeclared {
+		lower := strings.ToLower(title)
+		nonArticleTitles := []string{"login", "sign in", "search results", "404", "not found", "error"}
+		for _, t := range nonArticleTitles {
+			if strings.Contains(lower, t) {
+				return fmt.Sprintf("page title matches non-article signal %q", t)
+			}
 		}
 	}
 	// Binary or non-HTML content types that slipped through.
