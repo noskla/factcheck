@@ -38,6 +38,9 @@ func TestStaanProviderSearch(t *testing.T) {
 	p.BaseURL = server.URL
 	p.Client = server.Client()
 
+	// The real Staan/Qwant API only accepts count=10 (any other value returns
+	// HTTP 400), so the provider clamps to its single page size regardless of
+	// the requested limit. Pass a non-10 limit to prove the clamp.
 	cands, err := p.Search(context.Background(), "photoelectric effect", 25)
 	if err != nil {
 		t.Fatal(err)
@@ -48,8 +51,8 @@ func TestStaanProviderSearch(t *testing.T) {
 	if gotQ != "photoelectric effect" {
 		t.Errorf("q = %q", gotQ)
 	}
-	if gotCount != "25" {
-		t.Errorf("count = %q", gotCount)
+	if gotCount != "10" {
+		t.Errorf("count = %q, want clamped page size 10", gotCount)
 	}
 	if gotMarket != "en-gb" {
 		t.Errorf("market = %q", gotMarket)

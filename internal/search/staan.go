@@ -59,9 +59,12 @@ func (p *StaanProvider) Search(ctx context.Context, query string, limit int) ([]
 	}
 	base := strings.TrimRight(p.BaseURL, "/")
 
-	if limit <= 0 || limit > 50 {
-		limit = 10 // provider-side page size; the Go source cap is enforced later
-	}
+	// Staan/Qwant rejects any count other than 10 with HTTP 400 — verified
+	// against the live API (counts 5, 7, 8, 20, 25 all fail; 10 succeeds).
+	// Always request its single page size; the Go source cap is enforced
+	// later regardless of this provider page size, so callers cannot obtain
+	// more candidates by passing a larger limit.
+	limit = 10
 	q := url.Values{}
 	q.Set("q", query)
 	q.Set("count", strconv.Itoa(limit))
