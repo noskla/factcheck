@@ -44,6 +44,7 @@ export interface State {
 
 export type Event =
   | { type: "SUBMIT"; url: string }
+  | { type: "LOAD_REQUEST"; url?: string }
   | { type: "SUBMIT_RESULT"; resp: AnalysisResponse }
   | { type: "PROGRESS"; event: ProgressEvent }
   | { type: "TERMINAL"; resp: AnalysisResponse }
@@ -73,6 +74,12 @@ export function reducer(state: State, event: Event): State {
   switch (event.type) {
     case "SUBMIT":
       return { ...initialState, phase: "validating", submittedUrl: event.url };
+
+    case "LOAD_REQUEST":
+      // Loading an existing analysis by id (shared link, history entry, or
+      // browser back/forward). Unlike SUBMIT this never starts a new scan;
+      // the optional url is only kept for history/rescan context.
+      return { ...initialState, phase: "validating", submittedUrl: event.url ?? null };
 
     case "SUBMIT_RESULT": {
       const resp = event.resp;

@@ -17,6 +17,7 @@ import {
 } from "./components";
 import { content } from "./content";
 import { loadHistory, saveHistoryEntry, type HistoryEntry } from "./history";
+import { analysisIdFromPath, pushAnalysis, pushHome } from "./router";
 import { initialState, reducer, type State } from "./stateMachine";
 
 const WS_BASE = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
@@ -128,6 +129,51 @@ export default function App() {
 
   useEffect(() => () => closeSocket(), [closeSocket]);
 
+  /** Loads an existing analysis by id (shared link, history entry, or browser
+   * navigation). Never starts a new scan; follows live progress when the
+   * analysis is still queued/running. */
+  const openAnalysis = useCallback(
+    async (id: string, url?: string) => {
+      closeSocket();
+      dispatch({ type: "LOAD_REQUEST", url });
+      try {
+        const resp = await getAnalysis(id);
+        dispatch({ type: "SUBMIT_RESULT", resp });
+        if ((resp.status === "queued" || resp.status === "running") && resp.analysis_id) {
+          void connectProgress(resp.analysis_id, resp.ticket);
+        }
+      } catch {
+        dispatch({ type: "ERROR", message: content.errorGeneric });
+      }
+    },
+    [closeSocket, connectProgress],
+  );
+
+  // Deep link: open the analysis named in the URL on first load. The ref
+  // guard keeps StrictMode's double effect invocation from loading twice.
+  const initialLoadDone = useRef(false);
+  useEffect(() => {
+    if (initialLoadDone.current) return;
+    initialLoadDone.current = true;
+    const id = analysisIdFromPath(window.location.pathname);
+    if (id) void openAnalysis(id);
+  }, [openAnalysis]);
+
+  // Browser back/forward: mirror the URL into the state machine.
+  useEffect(() => {
+    const onPopState = () => {
+      const id = analysisIdFromPath(window.location.pathname);
+      if (id) {
+        void openAnalysis(id);
+      } else {
+        closeSocket();
+        dispatch({ type: "RESET" });
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [openAnalysis, closeSocket]);
+
   // Persist completed analyses to the front-end-only history (localStorage).
   // Cached hits count too: the article was analysed before and the user is
   // looking at it now. Dedup by URL keeps a rescan as a single entry.
@@ -147,21 +193,23 @@ export default function App() {
     );
   }, [state.phase, state.result, state.submittedUrl]);
 
-  // Reload a saved analysis from the API (cached result, no new scan).
+  // Reload a saved analysis from the API (cached result, no new scan) and
+  // make it shareable via its own URL.
   const handleHistorySelect = useCallback(
-    async (entry: HistoryEntry) => {
-      closeSocket();
-      // Record the URL as submitted so rescans and future saves have it.
-      dispatch({ type: "SUBMIT", url: entry.url });
-      try {
-        const resp = await getAnalysis(entry.id);
-        dispatch({ type: "SUBMIT_RESULT", resp });
-      } catch {
-        dispatch({ type: "ERROR", message: content.errorGeneric });
-      }
+    (entry: HistoryEntry) => {
+      pushAnalysis(entry.id);
+      void openAnalysis(entry.id, entry.url);
     },
-    [closeSocket],
+    [openAnalysis],
   );
+
+  // Sidebar navigation returns to the landing page.
+  const handleNavHome = useCallback(() => {
+    closeSocket();
+    dispatch({ type: "RESET" });
+    pushHome();
+    document.getElementById("url-input")?.focus();
+  }, [closeSocket]);
 
   const handleSubmit = useCallback(
     async (url: string) => {
@@ -170,6 +218,7 @@ export default function App() {
       try {
         const { resp } = await submitUrl(url);
         dispatch({ type: "SUBMIT_RESULT", resp });
+        if (resp.analysis_id) pushAnalysis(resp.analysis_id);
         if (
           (resp.status === "queued" || resp.status === "running") &&
           resp.analysis_id
@@ -177,6 +226,7 @@ export default function App() {
           void connectProgress(resp.analysis_id, resp.ticket);
         }
       } catch (e) {
+        pushHome();
         dispatch({
           type: "ERROR",
           message: e instanceof Error ? e.message : content.errorGeneric,
@@ -194,6 +244,8 @@ export default function App() {
       const { resp, httpStatus } = await reanalyze(s.analysisId);
       dispatch({ type: "RESCAN_RESULT", resp, httpStatus });
       if ((resp.status === "queued" || resp.status === "running") && resp.analysis_id) {
+        // A rescan supersedes the previous record with a new analysis id.
+        pushAnalysis(resp.analysis_id);
         void connectProgress(resp.analysis_id, resp.ticket);
       }
     } catch (e) {
@@ -219,8 +271,8 @@ export default function App() {
         <nav className="nav" aria-label={content.navLabel}>
           <button
             type="button"
-            aria-current="page"
-            onClick={() => document.getElementById("url-input")?.focus()}
+            aria-current={state.phase === "idle" ? "page" : undefined}
+            onClick={handleNavHome}
           >
             <Icon name="analyze" />
             {content.navAnalyze}
@@ -232,8 +284,6 @@ export default function App() {
         <UrlForm onSubmit={handleSubmit} busy={busy} />
 
         {state.phase === "idle" && <HistoryList entries={history} onSelect={handleHistorySelect} />}
-
-        {state.phase === "idle" && <p className="hint">{content.idleHint}</p>}
 
         {inProgress && <ProgressView state={state} />}
 

@@ -126,7 +126,6 @@ button { font: inherit; }
 .button:hover:not(:disabled) { background: #1d1d1d; border-color: var(--accent); }
 .button:disabled { opacity: .55; cursor: not-allowed; }
 .field-error { margin-top: 10px; color: var(--red); font-size: 13px; }
-.hint { margin-top: 28px; color: var(--muted); font-family: var(--mono); font-size: 13px; }
 
 /* ---------- History (landing page; front-end only) ---------- */
 .history { margin-top: 36px; }

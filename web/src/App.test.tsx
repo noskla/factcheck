@@ -100,6 +100,8 @@ beforeEach(() => {
   MockWebSocket.instances = [];
   vi.stubGlobal("WebSocket", MockWebSocket);
   localStorage.clear();
+  // Routing tests change the URL; every test starts on the landing page.
+  window.history.replaceState(null, "", "/");
 });
 
 afterEach(() => {
@@ -194,6 +196,121 @@ describe("History (landing page, front-end only)", () => {
   it("shows no history section when nothing was analysed yet", () => {
     render(<App />);
     expect(screen.queryByText(content.historyTitle)).not.toBeInTheDocument();
+  });
+});
+
+describe("Shareable analysis URLs", () => {
+  it("does not render the removed landing-page hint", () => {
+    render(<App />);
+    expect(
+      screen.queryByText(
+        "Paste an article URL to receive a cached result or start a new analysis.",
+      ),
+    ).not.toBeInTheDocument();
+  });
+
+  it("changes the URL to /analysis/<id> when an analysis is submitted", async () => {
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+    await screen.findByText(content.disclaimer);
+    expect(window.location.pathname).toBe("/analysis/a-1");
+  });
+
+  it("loads a shared analysis link on first load without submitting anything", async () => {
+    window.history.replaceState(null, "", "/analysis/a-9");
+    mockFetchOnce(
+      successResponse({ status: "succeeded", analysis_id: "a-9", title: "Shared Article" }),
+    );
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Shared Article" }),
+    ).toBeInTheDocument();
+    // Exactly one GET of the analysis; no POST /api/analyses (no new scan).
+    const calls = vi.mocked(fetch).mock.calls.map((c) => c[0] as string);
+    expect(calls).toEqual(["/api/analyses/a-9"]);
+  });
+
+  it("follows live progress when a shared link is still queued", async () => {
+    window.history.replaceState(null, "", "/analysis/a-1");
+    mockFetchOnce({
+      status: "queued",
+      analysis_id: "a-1",
+      bias_applicable: false,
+      source_limit: 100,
+      rescan_cooldown_hours: 336,
+    });
+    // The GET response carries no ticket, so the app issues one for the socket.
+    mockFetchOnce({ ticket: "t-9", expires_at: "2025-06-15T12:02:00Z" });
+    render(<App />);
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0));
+    const calls = vi.mocked(fetch).mock.calls.map((c) => c[0] as string);
+    expect(calls).toContain("/api/analyses/a-1/ws-ticket");
+    expect(lastSocket().url).toContain("ticket=t-9");
+  });
+
+  it("navigates to the analysis URL when a history entry is clicked", async () => {
+    saveHistoryEntry({
+      id: "a-9",
+      url: "https://old.example/article",
+      title: "Old Analysed Article",
+    });
+    mockFetchOnce(successResponse({ status: "succeeded", analysis_id: "a-9" }));
+    render(<App />);
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Old Analysed Article/ }));
+    await screen.findByText(content.disclaimer);
+    expect(window.location.pathname).toBe("/analysis/a-9");
+  });
+
+  it("returns to the landing page via the nav button and clears the URL", async () => {
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+    await screen.findByText(content.disclaimer);
+    expect(window.location.pathname).toBe("/analysis/a-1");
+
+    const user = userEvent.setup();
+    const nav = screen.getByRole("navigation", { name: content.navLabel });
+    await user.click(within(nav).getByRole("button", { name: content.navAnalyze }));
+
+    expect(window.location.pathname).toBe("/");
+    expect(screen.getByLabelText(content.formLabel)).toHaveFocus();
+    expect(screen.queryByText(content.disclaimer)).not.toBeInTheDocument();
+  });
+
+  it("mirrors browser back navigation back to the landing page", async () => {
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+    await screen.findByText(content.disclaimer);
+
+    act(() => {
+      window.history.replaceState(null, "", "/");
+      window.dispatchEvent(new Event("popstate"));
+    });
+
+    expect(screen.queryByText(content.disclaimer)).not.toBeInTheDocument();
+    expect(screen.getByLabelText(content.formLabel)).toBeInTheDocument();
+  });
+
+  it("loads the analysis named in the URL on browser forward navigation", async () => {
+    mockFetchOnce(
+      successResponse({ status: "succeeded", analysis_id: "a-7", title: "Forward Article" }),
+    );
+    render(<App />);
+    act(() => {
+      window.history.replaceState(null, "", "/analysis/a-7");
+      window.dispatchEvent(new Event("popstate"));
+    });
+
+    expect(
+      await screen.findByRole("heading", { name: "Forward Article" }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/analysis/a-7");
   });
 });
 

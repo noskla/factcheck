@@ -85,6 +85,5 @@ export const content = {
   progressStepDone: "completed",
   progressStepActive: "in progress",
 
-  idleHint: "Paste an article URL to receive a cached result or start a new analysis.",
   errorGeneric: "Something went wrong. Please try again.",
 } as const;
