@@ -20,7 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"log/slog"
+
 	"factcheck/internal/analysis"
+	"factcheck/internal/favicon"
 	"factcheck/internal/fetcher"
 	"factcheck/internal/llm"
 	"factcheck/internal/queue"
@@ -1094,4 +1097,68 @@ func TestIntegration_InsufficientEvidenceGate(t *testing.T) {
 			t.Fatalf("status = %q, want succeeded (detail=%v)", done.Status, done.RejectionDetail)
 		}
 	})
+}
+
+func TestIntegration_PublisherFavicon(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/favicon"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	h.programEvidence(3)
+	h.submit(ctx, url)
+	done := h.runNextJob(ctx)
+	if done.Status != "succeeded" {
+		t.Fatalf("status = %q", done.Status)
+	}
+
+	svc := favicon.NewService(h.fetcher, h.fetcher, favicon.StorageAllowlist{DB: h.db}, h.clock, slog.Default())
+
+	// Known domain but no icon programmed yet: not found, and the failure
+	// is cached for the negative TTL.
+	res, err := svc.Get(ctx, "news.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Found {
+		t.Fatal("expected not found before an icon exists")
+	}
+
+	// Program the conventional icon location; after the negative TTL
+	// expires it resolves and is served.
+	h.fetcher.setDoc("https://news.example.com/favicon.ico", 200, "image/x-icon", "ICONDATA")
+	h.clock.Advance(favicon.NegativeTTL + time.Minute)
+	res, err = svc.Get(ctx, "news.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Found || res.ContentType != "image/x-icon" || string(res.Body) != "ICONDATA" {
+		t.Fatalf("unexpected icon result: found=%v type=%q", res.Found, res.ContentType)
+	}
+
+	// Unknown domain: not found and no target fetch at all.
+	before := h.fetcher.totalCalls()
+	res, err = svc.Get(ctx, "unknown.example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Found {
+		t.Fatal("unknown domain must not be served")
+	}
+	if h.fetcher.totalCalls() != before {
+		t.Fatal("unknown domain must not trigger target fetches")
+	}
+
+	// Consent-denied domain: known but blacklisted, so not served even
+	// after the positive cache entry expires.
+	if _, err := h.db.ExecContext(ctx, `UPDATE domains SET consent_state='denied' WHERE canonical_host='news.example.com'`); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(favicon.PositiveTTL + time.Minute)
+	res, err = svc.Get(ctx, "news.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Found {
+		t.Fatal("consent-denied domain must not be served")
+	}
 }

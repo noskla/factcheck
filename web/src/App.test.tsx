@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
@@ -452,6 +452,46 @@ describe("cached success", () => {
     await screen.findByText(content.disclaimer);
     expect(document.querySelector("img")).toBeNull();
     expect((window as unknown as { __xss?: number }).__xss).toBeUndefined();
+  });
+});
+
+describe("publisher favicon", () => {
+  it("renders the same-origin favicon image for the publisher domain", async () => {
+    mockFetchOnce(successResponse({ publisher_domain: "example.com" }));
+    render(<App />);
+    await submitUrl();
+    await screen.findByText(content.publisherReputationTitle);
+
+    const img = document.querySelector("img.publisher__favicon");
+    expect(img).not.toBeNull();
+    expect(img).toHaveAttribute("src", "/api/publishers/example.com/favicon");
+    // Decorative image: empty alt, lazy, no referrer leakage.
+    expect(img).toHaveAttribute("alt", "");
+    expect(img).toHaveAttribute("referrerpolicy", "no-referrer");
+  });
+
+  it("falls back to the globe icon when the favicon fails to load", async () => {
+    mockFetchOnce(successResponse({ publisher_domain: "example.com" }));
+    render(<App />);
+    await submitUrl();
+    await screen.findByText(content.publisherReputationTitle);
+
+    const img = document.querySelector("img.publisher__favicon");
+    expect(img).not.toBeNull();
+    fireEvent.error(img as Element);
+
+    await waitFor(() =>
+      expect(document.querySelector("img.publisher__favicon")).toBeNull(),
+    );
+    expect(document.querySelector("svg.publisher__logo")).not.toBeNull();
+  });
+
+  it("renders no favicon when the result has no publisher domain", async () => {
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+    await screen.findByText(content.publisherReputationTitle);
+    expect(document.querySelector("img.publisher__favicon")).toBeNull();
   });
 });
 

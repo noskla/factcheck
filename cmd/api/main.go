@@ -19,6 +19,8 @@ import (
 
 	"factcheck/internal/analysis"
 	"factcheck/internal/config"
+	"factcheck/internal/favicon"
+	"factcheck/internal/fetcher"
 	"factcheck/internal/storage"
 	ws "factcheck/internal/websocket"
 )
@@ -27,6 +29,7 @@ type apiServer struct {
 	service       *analysis.Service
 	hub           *ws.Hub
 	tickets       *ws.TicketStore
+	favicons      *favicon.Service
 	upgrader      websocket.Upgrader
 	allowOrigins  []string
 	allowLoopback bool
@@ -62,10 +65,29 @@ func main() {
 	hub := ws.NewHub(db)
 	service := analysis.NewService(db, analysis.NewRealClock(), tickets)
 
+	// Publisher site icons: fetched server-side through the SSRF-safe
+	// fetcher (same protections as the worker's) and cached in memory. Only
+	// domains known to the database with an allowed consent state are served.
+	blockHost := func(host string) bool {
+		d, err := storage.GetDomainByHost(ctx, db, host)
+		if err != nil {
+			return false
+		}
+		return d.ConsentState == "denied"
+	}
+	iconFetcher := fetcher.NewFetcher(fetcher.NewNetResolver(),
+		fetcher.WithBlockHost(blockHost),
+		fetcher.WithAllowedContentTypes(favicon.ImageContentTypes...),
+		fetcher.WithMaxBodyBytes(favicon.MaxIconBytes),
+	)
+	pageFetcher := fetcher.NewFetcher(fetcher.NewNetResolver(), fetcher.WithBlockHost(blockHost))
+	favicons := favicon.NewService(iconFetcher, pageFetcher, favicon.StorageAllowlist{DB: db}, favicon.RealClock{}, logger)
+
 	s := &apiServer{
 		service:       service,
 		hub:           hub,
 		tickets:       tickets,
+		favicons:      favicons,
 		logger:        logger,
 		allowOrigins:  strings.Split(getenv("ALLOWED_ORIGINS", ""), ","),
 		allowLoopback: getenv("ALLOW_LOOPBACK_ORIGINS", "true") == "true",
@@ -83,6 +105,7 @@ func main() {
 	mux.HandleFunc("GET /api/analyses/{id}", s.handleGet)
 	mux.HandleFunc("POST /api/analyses/{id}/reanalyze", s.handleReanalyze)
 	mux.HandleFunc("POST /api/analyses/{id}/ws-ticket", s.handleTicket)
+	mux.HandleFunc("GET /api/publishers/{domain}/favicon", s.handlePublisherFavicon)
 	mux.HandleFunc("GET /ws", s.handleWS)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"status": "ok"})
@@ -185,6 +208,32 @@ func (s *apiServer) handleTicket(w http.ResponseWriter, r *http.Request) {
 		"ticket":     ticket.Token,
 		"expires_at": ticket.ExpiresAt.Format(time.RFC3339),
 	})
+}
+
+// handlePublisherFavicon serves a publisher's site icon. The bytes are
+// third-party content served from our origin, so the response overrides the
+// global CSP with a restrictive sandbox plus nosniff: script can never
+// execute even on direct navigation to an SVG icon, while <img> usage is
+// unaffected. Only known, consent-allowed domains are served (see the
+// favicon service allowlist), and responses are cached.
+func (s *apiServer) handlePublisherFavicon(w http.ResponseWriter, r *http.Request) {
+	res, err := s.favicons.Get(r.Context(), r.PathValue("domain"))
+	if err != nil {
+		s.logger.Error("publisher favicon", "error", err)
+		writeJSON(w, 500, map[string]string{"error": "internal error"})
+		return
+	}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if !res.Found {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		writeJSON(w, 404, map[string]string{"error": "not found"})
+		return
+	}
+	w.Header().Set("Content-Type", res.ContentType)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(200)
+	_, _ = w.Write(res.Body)
 }
 
 func (s *apiServer) handleWS(w http.ResponseWriter, r *http.Request) {

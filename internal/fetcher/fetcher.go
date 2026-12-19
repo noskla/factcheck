@@ -119,6 +119,18 @@ func WithMaxBodyBytes(n int64) Option {
 	return func(f *Fetcher) { f.maxBodyBytes = n }
 }
 
+// WithAllowedContentTypes merges additional allowed response content types
+// into the fetcher's allowlist (e.g. image types for icon fetching). The
+// default document types remain allowed. All other protections (IP pinning,
+// redirect inspection, size and time limits) are unchanged.
+func WithAllowedContentTypes(types ...string) Option {
+	return func(f *Fetcher) {
+		for _, t := range types {
+			f.allowedTypes[strings.ToLower(strings.TrimSpace(t))] = true
+		}
+	}
+}
+
 // NewFetcher builds a Fetcher with an injectable resolver. The dialer pins the
 // validated IP for the connection while preserving Host header and TLS SNI.
 func NewFetcher(resolver Resolver, opts ...Option) *Fetcher {

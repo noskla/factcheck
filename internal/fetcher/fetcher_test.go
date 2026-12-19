@@ -116,3 +116,19 @@ func TestFetcherRedirectLimit(t *testing.T) {
 		t.Fatalf("expected ErrTooManyRedirects, got %v", err)
 	}
 }
+
+func TestWithAllowedContentTypes(t *testing.T) {
+	f := NewFetcher(&fakeResolver{}, WithAllowedContentTypes("image/png", " Image/X-Icon "))
+	for _, ct := range []string{"image/png", "image/x-icon", "text/html"} {
+		if !f.allowedTypes[ct] {
+			t.Errorf("allowedTypes missing %q (defaults must remain allowed)", ct)
+		}
+	}
+	if f.allowedTypes["image/jpeg"] {
+		t.Error("unrelated image type must not be allowed implicitly")
+	}
+	// Default body cap is unchanged by the option.
+	if f.maxBodyBytes != MaxBodyBytes {
+		t.Errorf("maxBodyBytes = %d, want default %d", f.maxBodyBytes, MaxBodyBytes)
+	}
+}

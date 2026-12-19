@@ -387,6 +387,27 @@ function SourcesList({ sources }: { sources: SourceDTO[] }) {
 
 /* ---------- Publisher reputation ---------- */
 
+/** Publisher site icon, served same-origin by the backend (which fetches it
+ * through the SSRF-safe fetcher, validates it is an image, and caches it).
+ * Falls back to the globe icon when the site has no icon or loading fails.
+ * Decorative: the domain name is adjacent text, so alt is empty. */
+function PublisherFavicon({ domain }: { domain: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return <Icon name="globe" className="publisher__logo" />;
+  }
+  return (
+    <img
+      className="publisher__logo publisher__favicon"
+      src={`/api/publishers/${encodeURIComponent(domain)}/favicon`}
+      alt=""
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
 function PublisherCard({ result }: { result: AnalysisResponse }) {
   const hasInfo =
     result.publisher_description ||
@@ -398,7 +419,7 @@ function PublisherCard({ result }: { result: AnalysisResponse }) {
       <h2 className="label">{content.publisherReputationTitle}</h2>
       {domain && (
         <div className="publisher__head">
-          <Icon name="globe" className="publisher__logo" />
+          <PublisherFavicon domain={domain} />
           <div>
             <strong className="publisher__name">{domain}</strong>
             <span className="publisher__domain">{domain}</span>

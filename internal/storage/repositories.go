@@ -71,6 +71,25 @@ func GetDomainByRegistrable(ctx context.Context, db *sql.DB, registrable string)
 	return d, nil
 }
 
+// PublisherIconAllowed reports whether a publisher host may have its site
+// icon fetched and served: the host or its registrable domain must already
+// be known from previous analyses, and neither it nor any sibling under the
+// same registrable domain may be consent-denied (registrable-level
+// blacklist, so alternating subdomains cannot bypass it). This keeps the
+// icon endpoint from being abused as an open fetching proxy.
+func PublisherIconAllowed(ctx context.Context, db *sql.DB, host, registrable string) (bool, error) {
+	row := db.QueryRowContext(ctx, `
+		SELECT
+			EXISTS(SELECT 1 FROM domains WHERE canonical_host = $1 OR registrable_domain IN ($1, $2)),
+			EXISTS(SELECT 1 FROM domains WHERE (canonical_host = $1 OR registrable_domain IN ($1, $2)) AND consent_state = 'denied')`,
+		host, registrable)
+	var found, denied bool
+	if err := row.Scan(&found, &denied); err != nil {
+		return false, fmt.Errorf("publisher icon allowlist: %w", err)
+	}
+	return found && !denied, nil
+}
+
 func scanDomain(row *sql.Row) (*Domain, error) {
 	var d Domain
 	err := row.Scan(&d.ID, &d.CanonicalHost, &d.RegistrableDomain, &d.ReputationVerdict,
