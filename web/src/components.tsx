@@ -100,14 +100,15 @@ export function RescanButton({
   const eligible = nowMs >= availableMs;
   const disabled = !eligible || cooldown.rescanning;
 
-  let label: string;
-  if (cooldown.rescanning) {
-    label = content.rescanningLabel;
-  } else if (!eligible) {
-    label = `${content.rescanButtonDisabled} ${formatTimestamp(cooldown.rescanAvailableAt)}`;
-  } else {
-    label = content.rescanButton;
-  }
+  // The button keeps a stable action label; the availability instant is shown
+  // exactly once, in the description below (wired via aria-describedby), so
+  // the same information is never rendered twice.
+  const buttonLabel = cooldown.rescanning ? content.rescanningLabel : content.rescanButton;
+  const description = cooldown.rescanning
+    ? null // the button label already says "Rescan in progress…"
+    : !eligible
+      ? `${content.rescanAvailableAtLabel} ${formatTimestamp(cooldown.rescanAvailableAt)}`
+      : null;
 
   return (
     <div className="rescan">
@@ -115,17 +116,15 @@ export function RescanButton({
         type="button"
         onClick={onRescan}
         disabled={disabled}
-        aria-describedby="rescan-availability"
+        aria-describedby={description ? "rescan-availability" : undefined}
       >
-        {label}
+        {buttonLabel}
       </button>
-      <p id="rescan-availability" className="rescan-availability">
-        {eligible
-          ? cooldown.rescanning
-            ? content.rescanningLabel
-            : content.rescanButton
-          : `${content.rescanAvailableAtLabel} ${formatTimestamp(cooldown.rescanAvailableAt)}`}
-      </p>
+      {description && (
+        <p id="rescan-availability" className="rescan-availability">
+          {description}
+        </p>
+      )}
     </div>
   );
 }

@@ -194,15 +194,16 @@ describe("rescan button cooldown states", () => {
     render(<App />);
     await submitUrl();
 
-    const button = await screen.findByRole("button", {
-      name: new RegExp(content.rescanButtonDisabled),
-    });
+    // The button keeps a stable action label and is disabled.
+    const button = await screen.findByRole("button", { name: content.rescanButton });
     expect(button).toBeDisabled();
-    // Accessible availability text includes the localized date/time (shown on
-    // the button and in the description paragraph).
-    expect(
-      screen.getAllByText(new RegExp(content.rescanAvailableAtLabel)).length,
-    ).toBeGreaterThanOrEqual(1);
+    // The availability instant is shown exactly once (regression: it used to
+    // be duplicated on the button and in the description).
+    const availability = screen.getAllByText(new RegExp(content.rescanAvailableAtLabel));
+    expect(availability.length).toBe(1);
+    // It is wired to the button as its accessible description.
+    expect(button).toHaveAttribute("aria-describedby", "rescan-availability");
+    expect(availability[0]).toHaveAttribute("id", "rescan-availability");
   });
 
   it("is enabled exactly at the 14-day boundary", async () => {
@@ -221,9 +222,7 @@ describe("rescan button cooldown states", () => {
     render(<App />);
     await submitUrl();
 
-    const button = await screen.findByRole("button", {
-      name: new RegExp(content.rescanButtonDisabled),
-    });
+    const button = await screen.findByRole("button", { name: content.rescanButton });
     expect(button).toBeDisabled();
   });
 
@@ -292,9 +291,7 @@ describe("rescan button cooldown states", () => {
     render(<App />);
     await submitUrl();
     expect(fetch).toHaveBeenCalledTimes(1);
-    const button = screen.getByRole("button", {
-      name: new RegExp(content.rescanButtonDisabled),
-    });
+    const button = screen.getByRole("button", { name: content.rescanButton });
     expect(button).toBeDisabled();
   });
 });

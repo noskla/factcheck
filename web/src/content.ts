@@ -16,7 +16,6 @@ export const content = {
   attemptedAtLabel: "Last attempt",
   rescanAvailableAtLabel: "Rescan available at",
   rescanButton: "Rescan article",
-  rescanButtonDisabled: "Rescan available at",
   rescanningLabel: "Rescan in progress…",
 
   rejectionTitle: "This article could not be analyzed",
