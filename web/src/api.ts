@@ -30,6 +30,9 @@ export interface AnalysisResponse {
   manipulation_level?: number;
   bias_value?: number | null;
   bias_applicable: boolean;
+  /** Short (1-2 sentence) AI-generated explanation of the scores. Absent on
+   * results analyzed before this field existed. */
+  rationale?: string;
   scanned_at?: string;
   attempted_at?: string;
   rejection_reason?: string;

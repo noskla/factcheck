@@ -47,6 +47,7 @@ export const content = {
   contentChanged: "The article content changed since the previous scan.",
 
   scoresTitle: "Assessment",
+  rationaleTitle: "Why this assessment",
   misinformationLabel: "Misinformation level",
   manipulationLabel: "Manipulation level",
   biasLabel: "Political tone",

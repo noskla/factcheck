@@ -23,16 +23,24 @@ type Result struct {
 	Bias           any `json:"bias"`
 	BiasValue      *int
 	BiasApplicable bool
+	// Rationale is a short (1-2 sentence) explanation of why the scores were
+	// assigned, referencing the evidence.
+	Rationale string `json:"rationale"`
 }
+
+// maxRationaleRunes bounds the stored/displayed rationale to a short
+// explanation (roughly 1-2 sentences).
+const maxRationaleRunes = 600
 
 var categoryRegex = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`)
 
 var (
-	ErrMalformedOutput = errors.New("malformed Mistral output")
-	ErrInvalidCategory = errors.New("invalid category")
-	ErrInvalidRange    = errors.New("score out of range")
-	ErrInvalidBias     = errors.New("invalid bias value")
-	ErrUnknownField    = errors.New("unknown field in Mistral output")
+	ErrMalformedOutput  = errors.New("malformed Mistral output")
+	ErrInvalidCategory  = errors.New("invalid category")
+	ErrInvalidRange     = errors.New("score out of range")
+	ErrInvalidBias      = errors.New("invalid bias value")
+	ErrInvalidRationale = errors.New("invalid rationale")
+	ErrUnknownField     = errors.New("unknown field in Mistral output")
 )
 
 // EvidenceBundle is the immutable input sent to the model.
@@ -64,10 +72,11 @@ func ValidateResult(raw []byte) (*Result, error) {
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	var wire struct {
-		Category            string `json:"category"`
-		MisinformationLevel *int   `json:"misinformation_level"`
-		ManipulationLevel   *int   `json:"manipulation_level"`
-		Bias                any    `json:"bias"`
+		Category            string  `json:"category"`
+		MisinformationLevel *int    `json:"misinformation_level"`
+		ManipulationLevel   *int    `json:"manipulation_level"`
+		Bias                any     `json:"bias"`
+		Rationale           *string `json:"rationale"`
 	}
 	if err := dec.Decode(&wire); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrMalformedOutput, err)
@@ -111,5 +120,20 @@ func ValidateResult(raw []byte) (*Result, error) {
 	default:
 		return nil, fmt.Errorf("%w: unexpected type", ErrInvalidBias)
 	}
+
+	// rationale: required non-empty short explanation of the scores.
+	if wire.Rationale == nil || strings.TrimSpace(*wire.Rationale) == "" {
+		return nil, fmt.Errorf("%w: rationale is required", ErrInvalidRationale)
+	}
+	r.Rationale = truncateRunes(strings.TrimSpace(*wire.Rationale), maxRationaleRunes)
 	return r, nil
+}
+
+// truncateRunes limits s to n runes, adding an ellipsis when truncated.
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
 }

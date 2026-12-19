@@ -137,6 +137,7 @@ type Analysis struct {
 	BiasApplicable      bool
 	RejectionReason     *string
 	RejectionMessage    *string
+	Rationale           *string
 	ContentHash         *string
 	EvidenceBundleHash  *string
 	AnalyzerVersion     string

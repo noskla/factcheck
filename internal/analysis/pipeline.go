@@ -382,7 +382,7 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 	scannedAt := TruncateMinute(clock.Now())
 	if err := storage.SetAnalysisSucceeded(ctx, p.DB, a.ID, scannedAt,
 		result.Category, result.MisinformationLevel, result.ManipulationLevel,
-		result.BiasValue, result.BiasApplicable,
+		result.BiasValue, result.BiasApplicable, result.Rationale,
 		classification.ContentHash, bundle.BundleHash); err != nil {
 		return fail(&infraError{err})
 	}

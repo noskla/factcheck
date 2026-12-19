@@ -14,7 +14,7 @@ func TestValidateResult(t *testing.T) {
 	}{
 		{
 			name: "valid with numeric bias",
-			raw:  `{"category":"politics","misinformation_level":10,"manipulation_level":20,"bias":-1}`,
+			raw:  `{"category":"politics","misinformation_level":10,"manipulation_level":20,"bias":-1,"rationale":"Claims are mostly supported by the evidence."}`,
 			check: func(t *testing.T, r *Result) {
 				if r.Category != "politics" || r.MisinformationLevel != 10 || r.ManipulationLevel != 20 {
 					t.Fatalf("unexpected result: %+v", r)
@@ -26,7 +26,7 @@ func TestValidateResult(t *testing.T) {
 		},
 		{
 			name: "valid with bias false (not applicable) distinct from 0",
-			raw:  `{"category":"health","misinformation_level":0,"manipulation_level":0,"bias":false}`,
+			raw:  `{"category":"health","misinformation_level":0,"manipulation_level":0,"bias":false,"rationale":"Neutral reporting with no political tone."}`,
 			check: func(t *testing.T, r *Result) {
 				if r.BiasApplicable {
 					t.Fatal("bias false must mean not applicable")
@@ -38,7 +38,7 @@ func TestValidateResult(t *testing.T) {
 		},
 		{
 			name: "valid with bias 0 (center, applicable)",
-			raw:  `{"category":"economy","misinformation_level":50,"manipulation_level":50,"bias":0}`,
+			raw:  `{"category":"economy","misinformation_level":50,"manipulation_level":50,"bias":0,"rationale":"Mixed evidence with a centrist tone."}`,
 			check: func(t *testing.T, r *Result) {
 				if !r.BiasApplicable || r.BiasValue == nil || *r.BiasValue != 0 {
 					t.Fatal("bias 0 must be applicable center, distinct from false")
@@ -59,7 +59,10 @@ func TestValidateResult(t *testing.T) {
 		{name: "bias true invalid", raw: `{"category":"politics","misinformation_level":1,"manipulation_level":1,"bias":true}`, wantErr: ErrInvalidBias},
 		{name: "bias string invalid", raw: `{"category":"politics","misinformation_level":1,"manipulation_level":1,"bias":"left"}`, wantErr: ErrInvalidBias},
 		{name: "bias missing", raw: `{"category":"politics","misinformation_level":1,"manipulation_level":1}`, wantErr: ErrInvalidBias},
-		{name: "snake_case category ok", raw: `{"category":"social_science","misinformation_level":1,"manipulation_level":1,"bias":2}`, check: func(t *testing.T, r *Result) {
+		{name: "rationale missing", raw: `{"category":"politics","misinformation_level":1,"manipulation_level":1,"bias":0}`, wantErr: ErrInvalidRationale},
+		{name: "rationale empty", raw: `{"category":"politics","misinformation_level":1,"manipulation_level":1,"bias":0,"rationale":"  "}`, wantErr: ErrInvalidRationale},
+		{name: "rationale wrong type", raw: `{"category":"politics","misinformation_level":1,"manipulation_level":1,"bias":0,"rationale":42}`, wantErr: ErrMalformedOutput},
+		{name: "snake_case category ok", raw: `{"category":"social_science","misinformation_level":1,"manipulation_level":1,"bias":2,"rationale":"Evidence supports the claims."}`, check: func(t *testing.T, r *Result) {
 			if r.Category != "social_science" {
 				t.Fatalf("category = %q", r.Category)
 			}

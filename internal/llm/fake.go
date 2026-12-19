@@ -44,6 +44,6 @@ func (f *FakeProvider) Analyze(ctx context.Context, bundle EvidenceBundle) ([]by
 	man := (n / 7) % 101
 	bias := (n % 5) - 2
 	return []byte(fmt.Sprintf(
-		`{"category":"politics","misinformation_level":%d,"manipulation_level":%d,"bias":%d}`,
+		`{"category":"politics","misinformation_level":%d,"manipulation_level":%d,"bias":%d,"rationale":"Synthetic rationale for local development and tests."}`,
 		mis, man, bias)), nil
 }

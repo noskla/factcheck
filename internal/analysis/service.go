@@ -38,6 +38,7 @@ type SubmitResponse struct {
 	ManipulationLevel   *int        `json:"manipulation_level,omitempty"`
 	BiasValue           *int        `json:"bias_value,omitempty"`
 	BiasApplicable      bool        `json:"bias_applicable"`
+	Rationale           *string     `json:"rationale,omitempty"`
 	ScannedAt           *string     `json:"scanned_at,omitempty"`
 	AttemptedAt         *string     `json:"attempted_at,omitempty"`
 	RejectionReason     *string     `json:"rejection_reason,omitempty"`
@@ -144,6 +145,7 @@ func (s *Service) GetAnalysis(ctx context.Context, id string) (*SubmitResponse, 
 		resp.MisinformationLevel = a.MisinformationLevel
 		resp.ManipulationLevel = a.ManipulationLevel
 		resp.BiasValue = a.BiasValue
+		resp.Rationale = a.Rationale
 		if a.ScannedAt != nil {
 			v := FormatRFC3339UTC(*a.ScannedAt)
 			resp.ScannedAt = &v
@@ -303,6 +305,7 @@ func (s *Service) cachedSuccessResponse(ctx context.Context, a *storage.Analysis
 		ManipulationLevel:   a.ManipulationLevel,
 		BiasValue:           a.BiasValue,
 		BiasApplicable:      a.BiasApplicable,
+		Rationale:           a.Rationale,
 		AnalyzerVersion:     a.AnalyzerVersion,
 		SourceLimit:         MaxSourcesPerAnalysis,
 		RescanCooldownHours: int(UserRescanCooldown.Hours()),

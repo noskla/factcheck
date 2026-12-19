@@ -59,8 +59,12 @@ var resultSchema = map[string]any{
 				map[string]any{"type": "boolean", "enum": []any{false}},
 			},
 		},
+		"rationale": map[string]any{
+			"type":        "string",
+			"description": "1-2 sentences explaining why these scores were assigned, referencing the article's claims/language and the evidence sources.",
+		},
 	},
-	"required":             []string{"category", "misinformation_level", "manipulation_level", "bias"},
+	"required":             []string{"category", "misinformation_level", "manipulation_level", "bias", "rationale"},
 	"additionalProperties": false,
 }
 
@@ -73,6 +77,7 @@ Fields:
 - misinformation_level: integer 0-100. Identify the article's specific factual claims and check them against the evidence sources. 0 = all checkable claims are supported by the evidence. Higher = claims that are false, unsupported, contradicted by the evidence, partially true, or decontextualized. If the evidence contradicts the article, score high. If the article makes no checkable factual claims (pure opinion), score low for misinformation but assess manipulation separately.
 - manipulation_level: integer 0-100. Assess loaded or emotional language, sensational or misleading headlines, framing, selective omission of relevant facts, stereotyping, and opinion presented as fact. Opinion pieces using loaded language score higher here EVEN WHEN their facts are accurate. 0 = neutral, straight reporting.
 - bias: integer -2 (far left), -1 (left), 0 (center), 1 (right), 2 (far right) describing the political leaning of the article's tone, or false when not politically applicable.
+- rationale: 1-2 sentences explaining WHY you assigned these scores — cite the specific claims, language, or framing in the article and how the evidence sources support or contradict them.
 
 Use the evidence sources to corroborate or contradict the article. Do not invent sources, facts, or publisher reputation. Do not claim absolute truth; score what the evidence supports.`
 

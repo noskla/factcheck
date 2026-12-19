@@ -150,6 +150,31 @@ button:disabled {
   margin: 0.25rem 0 0;
 }
 
+/* Bias line: control the margin explicitly (otherwise the browser default
+   <p> margin makes the gap to its explanation much wider than the score
+   explanations). Top margin matches the .score block rhythm; the small
+   bottom margin keeps its explanation tight, like the score explanations. */
+.bias {
+  margin: 1rem 0 0.25rem;
+}
+
+.rationale {
+  background: var(--bg);
+  border-left: 3px solid var(--accent);
+  border-radius: 4px;
+  padding: 0.75rem 0.9rem;
+  margin: 1rem 0;
+}
+
+.rationale h3 {
+  margin: 0 0 0.35rem;
+  font-size: 0.95rem;
+}
+
+.rationale p {
+  margin: 0;
+}
+
 .publisher {
   border: 1px dashed var(--border);
   border-radius: 6px;

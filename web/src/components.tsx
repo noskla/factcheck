@@ -224,6 +224,13 @@ export function ResultView({
       </p>
       <p className="score-explanation">{content.scoreExplanations.bias}</p>
 
+      {result.rationale && (
+        <div className="rationale">
+          <h3>{content.rationaleTitle}</h3>
+          <p>{result.rationale}</p>
+        </div>
+      )}
+
       {result.publisher_leaning && (
         <aside className="publisher" aria-label={content.publisherReputationTitle}>
           <h3>{content.publisherReputationTitle}</h3>

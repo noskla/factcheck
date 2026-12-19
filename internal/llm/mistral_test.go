@@ -25,7 +25,7 @@ func TestMistralProviderAnalyze(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &gotBody)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"category\":\"science\",\"misinformation_level\":5,\"manipulation_level\":10,\"bias\":false}"}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"category\":\"science\",\"misinformation_level\":5,\"manipulation_level\":10,\"bias\":false,\"rationale\":\"Evidence supports the claims.\"}"}}]}`))
 	}))
 	defer server.Close()
 
@@ -90,7 +90,7 @@ func TestMistralProviderArrayContent(t *testing.T) {
 	// Mistral returns content as an array of chunks for structured output.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":[{"type":"text","text":"{\"category\":\"health\",\"misinformation_level\":3,\"manipulation_level\":7,\"bias\":0}"}]}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":[{"type":"text","text":"{\"category\":\"health\",\"misinformation_level\":3,\"manipulation_level\":7,\"bias\":0,\"rationale\":\"Mostly accurate with a centrist tone.\"}"}]}}]}`))
 	}))
 	defer server.Close()
 	p, _ := NewMistralProvider("key", "model")

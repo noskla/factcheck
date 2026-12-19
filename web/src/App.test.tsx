@@ -23,6 +23,7 @@ function successResponse(overrides: Partial<AnalysisResponse> = {}): AnalysisRes
     manipulation_level: 30,
     bias_value: -1,
     bias_applicable: true,
+    rationale: "The article's claims are largely supported by the cited evidence, though the framing is loaded.",
     scanned_at: "2025-06-01T12:00:00Z",
     rescan_available_at: "2025-06-15T12:00:00Z",
     analyzer_version: "1",
@@ -129,6 +130,27 @@ describe("cached success", () => {
     ).toBeInTheDocument();
     // Publisher reputation separate from article scores.
     expect(screen.getByText(content.publisherReputationTitle)).toBeInTheDocument();
+  });
+
+  it("shows the AI rationale explaining the scores", async () => {
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+    expect(await screen.findByText(content.rationaleTitle)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "The article's claims are largely supported by the cited evidence, though the framing is loaded.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("hides the rationale when the result has none (older analyses)", async () => {
+    const { rationale: _omit, ...noRationale } = successResponse();
+    mockFetchOnce(noRationale);
+    render(<App />);
+    await submitUrl();
+    await screen.findByText(content.disclaimer);
+    expect(screen.queryByText(content.rationaleTitle)).not.toBeInTheDocument();
   });
 
   it("renders untrusted values as text, never HTML", async () => {
