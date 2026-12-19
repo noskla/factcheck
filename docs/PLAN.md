@@ -221,6 +221,7 @@ Political leaning alone must never cause a block. Blocks are for security, safet
 ### 5.4 Publisher political-leaning reputation
 
 - Use a replaceable provider interface and, where possible, compare multiple independent reputation sources.
+- Research must go beyond a generic description: surface the publisher's ownership and parent company, funding model, political or governmental ties of its owners/executives/funders, and notable controversies or independent bias ratings — including details that appear deep inside a source, not only its lead.
 - Store the label, rationale or methodology reference, evidence URL, provider, confidence, and last-checked time.
 - Display `unknown` or `conflicting` when evidence is absent or inconsistent.
 - Keep publisher reputation visually and analytically separate from the article's own bias and misinformation scores.

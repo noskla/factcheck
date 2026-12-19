@@ -169,7 +169,7 @@ var publisherSchema = map[string]any{
 	"properties": map[string]any{
 		"description": map[string]any{
 			"type":        "string",
-			"description": "One sentence describing what this publisher is (e.g. who runs it, its country, its nature), grounded ONLY in the evidence text.",
+			"description": "1-3 sentences investigating who owns and funds this publisher, including political or governmental ties of its owners, executives, or funders, and notable controversies or independent bias ratings, grounded ONLY in the evidence text.",
 		},
 		"leaning": map[string]any{
 			"type": "string",
@@ -180,19 +180,21 @@ var publisherSchema = map[string]any{
 	"additionalProperties": false,
 }
 
-// publisherSystemPrompt instructs the model to ground the summary strictly in
-// the provided evidence and to admit uncertainty rather than invent (PLAN.md
-// §5.4: never invent a publisher reputation without supporting evidence).
-const publisherSystemPrompt = `You describe a news publisher based ONLY on the evidence text provided about it. Produce ONLY a single JSON object, no markdown, no commentary.
+// publisherSystemPrompt instructs the model to investigate the publisher
+// strictly from the provided evidence — surfacing ownership, funding,
+// political ties, and controversies rather than stopping at a generic
+// description — and to admit uncertainty rather than invent (PLAN.md §5.4:
+// never invent a publisher reputation without supporting evidence).
+const publisherSystemPrompt = `You investigate a news publisher based ONLY on the evidence text provided about it. The evidence may contain several sources, each introduced by a "=== SOURCE: <url> ===" header; excerpts may be marked with "[...]". Produce ONLY a single JSON object, no markdown, no commentary.
 
 Fields:
-- description: exactly ONE sentence stating what this publisher is — who owns/runs it, its country, and its nature (e.g. "Source associated with the Ukrainian government", "Independent US regional news outlet"). Use ONLY facts present in the evidence text. If the evidence does not describe the publisher, write "Unknown publisher".
-- leaning: the publisher's political leaning as "left", "center", or "right" ONLY if the evidence clearly states it; otherwise "unknown". Use "conflicting" if the evidence gives contradictory leanings.
+- description: 1-3 sentences describing what this publisher is and who is behind it. You MUST include, whenever the evidence mentions them: the owner or parent company; political, governmental, or party ties of the owners, executives, or funders (name the people, parties, or governments involved); the funding model; and notable controversies, criticisms, or independent bias ratings. Do NOT stop at a generic description — significant ownership or political details count even when they appear deep in the evidence or in only one of the sources. Use ONLY facts present in the evidence text. If the evidence does not describe the publisher, write "Unknown publisher".
+- leaning: the publisher's political leaning as "left", "center", or "right". Base it on explicit bias ratings AND on documented political or governmental ties of owners, executives, or funders stated in the evidence (for example, an owner who advises a right-wing government indicates a right association); name that tie in the description. Use "unknown" when the evidence supports no leaning, and "conflicting" when sources contradict each other.
 
 Never invent facts, ownership, or reputation not present in the evidence text. When unsure, prefer "unknown".`
 
-// SummarizePublisher returns raw JSON for a grounded one-sentence publisher
-// description + leaning, derived only from the supplied evidence text.
+// SummarizePublisher returns raw JSON for a grounded publisher description
+// + leaning, derived only from the supplied evidence text.
 func (p *MistralProvider) SummarizePublisher(ctx context.Context, domain, evidenceText string) ([]byte, error) {
 	user := fmt.Sprintf("PUBLISHER DOMAIN: %s\n\n=== EVIDENCE TEXT ABOUT THE PUBLISHER ===\n%s", domain, evidenceText)
 	return p.chat(ctx, publisherSystemPrompt, user, map[string]any{

@@ -50,13 +50,14 @@ type SubmitResponse struct {
 	RescanCooldownHours int         `json:"rescan_cooldown_hours"`
 	Sources             []SourceDTO `json:"sources,omitempty"`
 	PublisherLeaning    string      `json:"publisher_leaning,omitempty"`
-	// Grounded publisher-reputation research (PLAN.md §5.4): a one-sentence
-	// description of the publisher and the evidence source it is based on.
+	// Grounded publisher-reputation research (PLAN.md §5.4): a short
+	// description of the publisher (ownership, funding, political ties) and
+	// the evidence source it is based on.
 	PublisherDescription string `json:"publisher_description,omitempty"`
 	PublisherEvidenceURL string `json:"publisher_evidence_url,omitempty"`
 	PublisherConfidence  string `json:"publisher_confidence,omitempty"`
 	PublisherDomain      string `json:"publisher_domain,omitempty"`
-	ContentChanged      bool        `json:"content_changed,omitempty"`
+	ContentChanged       bool   `json:"content_changed,omitempty"`
 }
 
 // SourceDTO is one evidence source as exposed by the API. Descriptions and

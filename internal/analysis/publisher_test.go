@@ -3,6 +3,7 @@ package analysis
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"factcheck/internal/fetcher"
@@ -36,6 +37,27 @@ func (f fakePageFetcher) FetchGET(ctx context.Context, rawURL string) (*fetcher.
 	return nil, fmt.Errorf("no doc for %s", rawURL)
 }
 
+// captureLLM records the evidence text it is given and returns a fixed,
+// valid publisher summary.
+type captureLLM struct {
+	domain   string
+	evidence string
+	raw      string
+}
+
+func (c *captureLLM) Analyze(ctx context.Context, bundle llm.EvidenceBundle) ([]byte, error) {
+	return nil, fmt.Errorf("unused in publisher tests")
+}
+
+func (c *captureLLM) SummarizePublisher(ctx context.Context, domain, evidenceText string) ([]byte, error) {
+	c.domain = domain
+	c.evidence = evidenceText
+	if c.raw != "" {
+		return []byte(c.raw), nil
+	}
+	return []byte(`{"description":"Owned by Alpac Capital, whose CEO advises PM Orban.","leaning":"right"}`), nil
+}
+
 func htmlDoc(url, body string) *fetcher.Document {
 	return &fetcher.Document{URL: url, StatusCode: 200, ContentType: "text/html", Body: []byte(body)}
 }
@@ -45,28 +67,101 @@ const publisherEvidenceHTML = `<html><head><title>United24</title></head><body><
 	`<p>It coordinates donations to support the country.</p>` +
 	`</article></body></html>`
 
-func TestPickPublisherEvidencePrefersWikipedia(t *testing.T) {
+func TestRankPublisherEvidencePrefersWikipedia(t *testing.T) {
 	cands := []search.Candidate{
 		{URL: "https://united24media.com/articles/123", Title: "own article"},
 		{URL: "https://united24media.com/about", Title: "about"},
 		{URL: "https://en.wikipedia.org/wiki/United24", Title: "wiki"},
 	}
-	url, conf := pickPublisherEvidence("united24media.com", cands)
-	if url != "https://en.wikipedia.org/wiki/United24" {
-		t.Fatalf("expected Wikipedia, got %q", url)
+	ranked := rankPublisherEvidence("united24media.com", cands, 3)
+	if len(ranked) != 2 {
+		t.Fatalf("ranked = %d sources, want 2 (own article excluded): %+v", len(ranked), ranked)
 	}
-	if conf != "high" {
-		t.Fatalf("confidence = %q", conf)
+	if ranked[0].URL != "https://en.wikipedia.org/wiki/United24" {
+		t.Fatalf("expected Wikipedia first, got %q", ranked[0].URL)
+	}
+	if ranked[0].Confidence != "high" {
+		t.Fatalf("confidence = %q", ranked[0].Confidence)
+	}
+	if ranked[1].URL != "https://united24media.com/about" {
+		t.Fatalf("expected about page second, got %q", ranked[1].URL)
 	}
 }
 
-func TestPickPublisherEvidenceSkipsOwnArticles(t *testing.T) {
+func TestRankPublisherEvidenceSkipsOwnArticles(t *testing.T) {
 	cands := []search.Candidate{
 		{URL: "https://united24media.com/articles/123", Title: "own article"},
 		{URL: "https://united24media.com/", Title: "home"},
 	}
-	if url, _ := pickPublisherEvidence("united24media.com", cands); url != "" {
-		t.Fatalf("expected no evidence from own pages, got %q", url)
+	if ranked := rankPublisherEvidence("united24media.com", cands, 3); len(ranked) != 0 {
+		t.Fatalf("expected no evidence from own pages, got %+v", ranked)
+	}
+}
+
+func TestRankPublisherEvidenceDistinctHosts(t *testing.T) {
+	cands := []search.Candidate{
+		{URL: "https://en.wikipedia.org/wiki/Euronews", Title: "wiki"},
+		{URL: "https://en.wikipedia.org/wiki/Alpac_Capital", Title: "wiki 2"},
+		{URL: "https://mediabiasfactcheck.com/euronews/", Title: "mbfc"},
+		{URL: "https://www.allsides.com/media-bias/euronews", Title: "allsides"},
+	}
+	ranked := rankPublisherEvidence("euronews.com", cands, 3)
+	if len(ranked) != 3 {
+		t.Fatalf("ranked = %d, want 3 distinct hosts: %+v", len(ranked), ranked)
+	}
+	hosts := map[string]bool{}
+	for _, s := range ranked {
+		h := hostOf(s.URL)
+		if hosts[h] {
+			t.Fatalf("duplicate host %q in %+v", h, ranked)
+		}
+		hosts[h] = true
+	}
+	if ranked[0].Confidence != "high" || ranked[1].Confidence != "medium" {
+		t.Fatalf("unexpected confidence order: %+v", ranked)
+	}
+}
+
+func TestInvestigativeExcerptShortTextUnchanged(t *testing.T) {
+	text := "United24 is a fundraising platform. It is owned by the government."
+	if got := investigativeExcerpt(text, 12000); got != text {
+		t.Fatalf("short text changed: %q", got)
+	}
+}
+
+func TestInvestigativeExcerptKeepsDeepOwnershipPassages(t *testing.T) {
+	// Lead filler without any investigative keyword, then a deep ownership
+	// passage, then more filler: lead-only truncation would lose the passage.
+	filler := strings.Repeat("The network broadcasts daily programmes from its studios. ", 200)
+	deep := " The channel is owned by Alpac Capital, whose CEO is well established in the government of PM Viktor Orban and whose father advises him. "
+	text := filler + deep + filler
+
+	got := investigativeExcerpt(text, 3000)
+	if !strings.Contains(got, "Alpac Capital") {
+		t.Fatal("deep ownership passage lost by excerpting")
+	}
+	if !strings.Contains(got, "Viktor Orban") {
+		t.Fatal("political-tie detail lost by excerpting")
+	}
+	if !strings.HasPrefix(got, filler[:100]) {
+		t.Fatal("excerpt must keep the lead of the text")
+	}
+	if len(got) > 3000 {
+		t.Fatalf("excerpt = %d bytes, exceeds budget 3000", len(got))
+	}
+	if !strings.Contains(got, "[...]") {
+		t.Fatal("excerpted windows must be marked as excerpts")
+	}
+}
+
+func TestInvestigativeExcerptNoKeywordsFallsBackToLead(t *testing.T) {
+	text := strings.Repeat("a", 5000)
+	got := investigativeExcerpt(text, 3000)
+	if len(got) > 3000 {
+		t.Fatalf("excerpt = %d bytes, exceeds budget 3000", len(got))
+	}
+	if got != text[:1000] {
+		t.Fatal("keyword-free text should degrade to the lead third")
 	}
 }
 
@@ -92,6 +187,50 @@ func TestResearchPublisherGroundedResult(t *testing.T) {
 	}
 	if got.Provider != "research" {
 		t.Fatalf("provider = %q", got.Provider)
+	}
+}
+
+func TestResearchPublisherCombinesMultipleSources(t *testing.T) {
+	wikiURL := "https://en.wikipedia.org/wiki/Euronews"
+	mbfcURL := "https://mediabiasfactcheck.com/euronews/"
+	wikiBody := `<html><head><title>Euronews</title></head><body><article>` +
+		`<p>Euronews is a Pan-European television news network headquartered in Lyon, France.</p>` +
+		`<p>It is majority-owned by Alpac Capital.</p>` +
+		`</article></body></html>`
+	mbfcBody := `<html><head><title>Euronews bias</title></head><body><article>` +
+		`<p>Media Bias/Fact Check rates Euronews right-center based on ownership ties.</p>` +
+		`</article></body></html>`
+	llmSpy := &captureLLM{}
+	rp := NewResearchPublisher(
+		fakeSearchProvider{candidates: []search.Candidate{
+			{URL: wikiURL, Title: "wiki"},
+			{URL: mbfcURL, Title: "mbfc"},
+		}},
+		fakePageFetcher{docs: map[string]*fetcher.Document{
+			wikiURL: htmlDoc(wikiURL, wikiBody),
+			mbfcURL: htmlDoc(mbfcURL, mbfcBody),
+		}},
+		llmSpy,
+	)
+	got, err := rp.LookupPublisher(context.Background(), "euronews.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Label != "right" {
+		t.Fatalf("leaning = %q, want right from the spy LLM", got.Label)
+	}
+	// Both independent sources must reach the model, labelled by URL.
+	for _, want := range []string{"=== SOURCE: " + wikiURL + " ===", "=== SOURCE: " + mbfcURL + " ===", "Alpac Capital", "right-center"} {
+		if !strings.Contains(llmSpy.evidence, want) {
+			t.Fatalf("evidence missing %q:\n%s", want, llmSpy.evidence)
+		}
+	}
+	// The primary (best-ranked, successfully fetched) source is stored.
+	if got.EvidenceURL != wikiURL {
+		t.Fatalf("evidence URL = %q, want primary %q", got.EvidenceURL, wikiURL)
+	}
+	if got.Confidence != "high" {
+		t.Fatalf("confidence = %q, want high", got.Confidence)
 	}
 }
 

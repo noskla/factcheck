@@ -45,8 +45,9 @@ export interface AnalysisResponse {
   rescan_cooldown_hours: number;
   sources?: SourceDTO[];
   publisher_leaning?: string;
-  /** Grounded one-sentence description of the publisher and its evidence
-   * source (researched online on the domain's first appearance). */
+  /** Grounded description of the publisher (ownership, funding, political
+   * ties) and its evidence source (researched online on the domain's first
+   * appearance). */
   publisher_description?: string;
   publisher_evidence_url?: string;
   publisher_confidence?: string;

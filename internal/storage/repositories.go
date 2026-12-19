@@ -119,15 +119,16 @@ func RecordPolicyObservation(ctx context.Context, db *sql.DB, domainID, directiv
 }
 
 // PublisherReputation is the full grounded publisher-reputation research
-// stored per domain (PLAN.md §5.4): a one-sentence description, the political
-// leaning label, the evidence source, provider, and confidence.
+// stored per domain (PLAN.md §5.4): a short description covering ownership,
+// funding, and political ties, the political leaning label, the evidence
+// source, provider, and confidence.
 type PublisherReputation struct {
-	Description  string
-	Leaning      string
-	EvidenceURL  string
-	Provider     string
-	Confidence   string
-	CheckedAt    time.Time
+	Description string
+	Leaning     string
+	EvidenceURL string
+	Provider    string
+	Confidence  string
+	CheckedAt   time.Time
 }
 
 // SetPublisherReputation stores the full grounded publisher-reputation

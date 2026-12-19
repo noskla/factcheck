@@ -61,12 +61,12 @@ type EvidenceSource struct {
 type Provider interface {
 	// Analyze calls the model with the evidence bundle and returns raw JSON bytes.
 	Analyze(ctx context.Context, bundle EvidenceBundle) ([]byte, error)
-	// SummarizePublisher returns raw JSON for a grounded one-sentence publisher
+	// SummarizePublisher returns raw JSON for a grounded publisher
 	// description + leaning, derived ONLY from the provided evidence text.
 	SummarizePublisher(ctx context.Context, domain, evidenceText string) ([]byte, error)
 }
 
-// PublisherSummary is a grounded one-sentence description of a publisher plus
+// PublisherSummary is a grounded short description of a publisher plus
 // its political leaning, produced only from supplied evidence text (PLAN.md
 // §5.4: the model must never invent a reputation without supporting evidence).
 type PublisherSummary struct {
