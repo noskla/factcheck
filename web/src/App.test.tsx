@@ -115,16 +115,25 @@ async function submitUrl(url = "https://example.com/article") {
   return user;
 }
 
-describe("Sidebar", () => {
+describe("App shell", () => {
   it("shows the brand, copyright, legal disclaimer, and a nav button that focuses the URL input", async () => {
     render(<App />);
     expect(screen.getByText(content.appTitle)).toBeInTheDocument();
-    expect(screen.getByText(content.sidebarCopyright)).toBeInTheDocument();
-    expect(screen.getByText(content.sidebarLegal)).toBeInTheDocument();
+    expect(screen.getByText(content.footerCopyright)).toBeInTheDocument();
+    expect(screen.getByText(content.footerLegal)).toBeInTheDocument();
     const user = userEvent.setup();
     const nav = screen.getByRole("navigation", { name: content.navLabel });
     await user.click(within(nav).getByRole("button", { name: content.navAnalyze }));
     expect(screen.getByLabelText(content.formLabel)).toHaveFocus();
+  });
+
+  it("renders the footer after main so it sits at the bottom on mobile", () => {
+    render(<App />);
+    const main = screen.getByRole("main");
+    const footer = screen.getByRole("contentinfo");
+    expect(
+      main.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 });
 

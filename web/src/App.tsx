@@ -188,10 +188,6 @@ export default function App() {
             {content.navAnalyze}
           </button>
         </nav>
-        <footer className="sidebar__foot">
-          <p className="sidebar__copyright">{content.sidebarCopyright}</p>
-          <p className="sidebar__legal">{content.sidebarLegal}</p>
-        </footer>
       </aside>
 
       <main className="main">
@@ -237,6 +233,13 @@ export default function App() {
           </p>
         )}
       </main>
+
+      <footer className="app-foot">
+        <div className="app-foot__inner">
+          <p className="app-foot__copyright">{content.footerCopyright}</p>
+          <p className="app-foot__legal">{content.footerLegal}</p>
+        </div>
+      </footer>
     </div>
   );
 }

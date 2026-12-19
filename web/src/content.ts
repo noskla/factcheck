@@ -4,8 +4,8 @@ export const content = {
   // Brand / sidebar (Nexora design).
   appTitle: "Nexora",
   appTagline: "Hosted in Europe",
-  sidebarCopyright: "© 2026 nexora.metsa.dev",
-  sidebarLegal:
+  footerCopyright: "© 2026 nexora.metsa.dev",
+  footerLegal:
     "Provided information is an estimate created using artificial intelligence and may be incomplete or inaccurate. Articles remain the property of their original owners and companies.",
   navLabel: "Main",
   navAnalyze: "Analyze article",
