@@ -30,3 +30,6 @@ web/coverage/
 # Test artifacts
 playwright-report/
 test-results/
+
+# TypeScript build info
+*.tsbuildinfo
