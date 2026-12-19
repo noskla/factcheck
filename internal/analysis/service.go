@@ -8,9 +8,17 @@ import (
 	"time"
 
 	"factcheck/internal/articles"
+	"factcheck/internal/auth"
 	"factcheck/internal/storage"
 	"factcheck/internal/websocket"
 )
+
+// QuotaCharger charges one unit of a caller's daily quota. The production
+// implementation is *auth.Service; nil disables charging (tests that focus
+// on other behavior leave it nil).
+type QuotaCharger interface {
+	Charge(ctx context.Context, c auth.Caller) (auth.Decision, error)
+}
 
 // Service implements the submission, cache, and rescan business logic. HTTP
 // handlers in cmd/api are thin wrappers around this service.
@@ -18,6 +26,7 @@ type Service struct {
 	DB      *sql.DB
 	Clock   Clock
 	Tickets *websocket.TicketStore
+	Quota   QuotaCharger
 }
 
 func NewService(db *sql.DB, clock Clock, tickets *websocket.TicketStore) *Service {
@@ -61,6 +70,10 @@ type SubmitResponse struct {
 	PublisherConfidence  string `json:"publisher_confidence,omitempty"`
 	PublisherDomain      string `json:"publisher_domain,omitempty"`
 	ContentChanged       bool   `json:"content_changed,omitempty"`
+	// Quota fields are set on 429 rate_limited responses (PLAN.md §9b).
+	QuotaLimit   int    `json:"quota_limit,omitempty"`
+	QuotaUsed    int    `json:"quota_used,omitempty"`
+	QuotaResetAt string `json:"quota_reset_at,omitempty"`
 }
 
 // SourceDTO is one evidence source as exposed by the API. Descriptions and
@@ -75,8 +88,9 @@ type SourceDTO struct {
 
 // Submit validates, canonicalizes, and routes a submitted URL: cached success,
 // negative cache, active-job attach, or enqueue. Cache hits perform zero
-// target, search, reputation, and Mistral requests.
-func (s *Service) Submit(ctx context.Context, rawURL, subscriber string) (*SubmitResponse, int, error) {
+// target, search, reputation, and Mistral requests and consume no quota;
+// only paths that start or attach to real work (202) charge one unit.
+func (s *Service) Submit(ctx context.Context, rawURL string, caller auth.Caller) (*SubmitResponse, int, error) {
 	canon, err := articles.ParseAndCanonicalize(rawURL)
 	if err != nil {
 		return nil, 400, fmt.Errorf("invalid URL: %w", err)
@@ -94,7 +108,10 @@ func (s *Service) Submit(ctx context.Context, rawURL, subscriber string) (*Submi
 
 	// Deduplicate active work first: attach instead of creating another job.
 	if active, err := storage.GetActiveAnalysisByHash(ctx, s.DB, canon.Hash); err == nil {
-		return s.attachResponse(ctx, active, subscriber), 202, nil
+		if resp, code, err := s.chargeQuota(ctx, caller); resp != nil || err != nil {
+			return resp, code, err
+		}
+		return s.attachResponse(ctx, active, caller.ScopeKey), 202, nil
 	}
 
 	// Successful cache.
@@ -107,7 +124,11 @@ func (s *Service) Submit(ctx context.Context, rawURL, subscriber string) (*Submi
 		return s.cachedRejectionResponse(rej), 200, nil
 	}
 
-	// Enqueue a new job.
+	// Enqueue a new job. Quota is charged BEFORE any row exists so an
+	// over-limit caller can never leave work behind for the worker.
+	if resp, code, err := s.chargeQuota(ctx, caller); resp != nil || err != nil {
+		return resp, code, err
+	}
 	domain, err := storage.GetOrCreateDomain(ctx, s.DB, host, registrable)
 	if err != nil {
 		return nil, 500, err
@@ -123,13 +144,39 @@ func (s *Service) Submit(ctx context.Context, rawURL, subscriber string) (*Submi
 	if err := storage.CreateAnalysis(ctx, s.DB, a); err != nil {
 		if storage.IsUniqueViolation(err) {
 			// Lost a race with a concurrent submission: attach to the winner.
+			// Already charged above; attaching must not charge twice.
 			if active, err2 := storage.GetActiveAnalysisByHash(ctx, s.DB, canon.Hash); err2 == nil {
-				return s.attachResponse(ctx, active, subscriber), 202, nil
+				return s.attachResponse(ctx, active, caller.ScopeKey), 202, nil
 			}
 		}
 		return nil, 500, err
 	}
-	return s.attachResponse(ctx, a, subscriber), 202, nil
+	return s.attachResponse(ctx, a, caller.ScopeKey), 202, nil
+}
+
+// chargeQuota consumes one quota unit when a limiter is configured. It
+// returns (nil, 0, nil) when the call may proceed, a 429 response when the
+// caller is over the daily limit, or a 500 error on infrastructure failure.
+func (s *Service) chargeQuota(ctx context.Context, caller auth.Caller) (*SubmitResponse, int, error) {
+	if s.Quota == nil {
+		return nil, 0, nil
+	}
+	d, err := s.Quota.Charge(ctx, caller)
+	if err != nil {
+		return nil, 500, fmt.Errorf("quota charge: %w", err)
+	}
+	if d.Allowed {
+		return nil, 0, nil
+	}
+	return &SubmitResponse{
+		Status:              "rate_limited",
+		QuotaLimit:          d.Limit,
+		QuotaUsed:           d.Used,
+		QuotaResetAt:        FormatRFC3339UTC(d.ResetAt),
+		SourceLimit:         MaxSourcesPerAnalysis,
+		RescanCooldownHours: int(UserRescanCooldown.Hours()),
+		BiasApplicable:      false,
+	}, 429, nil
 }
 
 // GetAnalysis returns an authorized snapshot of one analysis.
@@ -188,7 +235,7 @@ func (s *Service) GetAnalysis(ctx context.Context, id string) (*SubmitResponse, 
 // Reanalyze enqueues a user-requested rescan only at or after the
 // server-computed rescan_available_at. Early or tampered requests are rejected
 // with rescan_available_at and zero external calls.
-func (s *Service) Reanalyze(ctx context.Context, id, subscriber string) (*SubmitResponse, int, error) {
+func (s *Service) Reanalyze(ctx context.Context, id string, caller auth.Caller) (*SubmitResponse, int, error) {
 	a, err := storage.GetAnalysis(ctx, s.DB, id)
 	if errors.Is(err, storage.ErrNotFound) {
 		return nil, 404, err
@@ -238,7 +285,16 @@ func (s *Service) Reanalyze(ctx context.Context, id, subscriber string) (*Submit
 
 	// Active-work deduplication: repeated clicks attach to the running job.
 	if active, err := storage.GetActiveAnalysisByHash(ctx, s.DB, a.CanonicalURLHash); err == nil {
-		return s.attachResponse(ctx, active, subscriber), 202, nil
+		if resp, code, err := s.chargeQuota(ctx, caller); resp != nil || err != nil {
+			return resp, code, err
+		}
+		return s.attachResponse(ctx, active, caller.ScopeKey), 202, nil
+	}
+
+	// Charge BEFORE the transaction creates any row so an over-limit caller
+	// can never leave work behind.
+	if resp, code, err := s.chargeQuota(ctx, caller); resp != nil || err != nil {
+		return resp, code, err
 	}
 
 	// Supersede an active rejection (preserved as history) and enqueue exactly
@@ -265,8 +321,9 @@ func (s *Service) Reanalyze(ctx context.Context, id, subscriber string) (*Submit
 	if err := storage.CreateAnalysis(ctx, s.DB, newAnalysis); err != nil {
 		if storage.IsUniqueViolation(err) {
 			tx.Rollback()
+			// Already charged above; attaching must not charge twice.
 			if active, err2 := storage.GetActiveAnalysisByHash(ctx, s.DB, a.CanonicalURLHash); err2 == nil {
-				return s.attachResponse(ctx, active, subscriber), 202, nil
+				return s.attachResponse(ctx, active, caller.ScopeKey), 202, nil
 			}
 		}
 		return nil, 500, err
@@ -274,7 +331,7 @@ func (s *Service) Reanalyze(ctx context.Context, id, subscriber string) (*Submit
 	if err := tx.Commit(); err != nil {
 		return nil, 500, err
 	}
-	return s.attachResponse(ctx, newAnalysis, subscriber), 202, nil
+	return s.attachResponse(ctx, newAnalysis, caller.ScopeKey), 202, nil
 }
 
 // IssueTicket creates a short-lived scoped WebSocket ticket for an analysis.

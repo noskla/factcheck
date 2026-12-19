@@ -389,6 +389,37 @@ Terminal `completed` events include `scanned_at` and the new `rescan_available_a
 
 Remove credentials, sensitive query strings, internal addresses, stack traces, raw parser details, and raw provider errors from events. Use reconnect backoff and the last received sequence number to resume without duplicate display.
 
+## 9b. User accounts, roles, and daily quotas
+
+Added 2026-12-20 (product decision; see docs/adr/0006).
+
+### Roles and quotas
+
+| Role | Daily analysis quota | Notes |
+| --- | --- | --- |
+| Anonymous (unauthenticated) | 3 | Counted against **both** the IP address and an opaque first-party browser-ID cookie (both stored only as HMAC hashes). A request is allowed only while **both** counters are under the limit; clearing cookies or changing IP alone does not reset the other counter. This is a soft abuse limit, not a hard identity boundary. |
+| `normal` | 30 | Self-registered accounts. |
+| `unlimited` | none | Created by an operator via CLI. |
+| `admin` | none | Operator-created; **TOTP 2FA mandatory** before any admin capability; administrator panel comes later. |
+
+- The quota window is the **UTC calendar day**; `reset_at` (next UTC midnight) is returned with limit responses.
+- **Only real work counts**: a submission that starts or attaches to analysis work (`202` queued/running) and eligible rescans consume one unit. Cache hits and stored rejections (`200`) are free. Invalid URLs (`400`) are free.
+- Charging is atomic (single `INSERT … ON CONFLICT … DO UPDATE … RETURNING` per subject, in one transaction for the anonymous dual counter) so concurrent submissions cannot bypass the limit; exceeding submissions are rolled back and receive `429` with `quota_limit`, `quota_used`, and `quota_reset_at`.
+- Quotas are enforced in `internal/analysis` at the exact points where work is created or attached — never in HTTP handlers.
+
+### Accounts and authentication
+
+- **Registration is open** (email + password). No SMTP provider is configured yet, so there is **no email verification and no password reset**; the auth package is structured so SMTP flows (verification, reset) can be enabled later by configuration alone. Users who forget their password are locked out — operators can reset via CLI.
+- **Passwords**: argon2id (OWASP parameters), minimum 12 characters, maximum 128. Hashes never leave the server; passwords are never logged.
+- **Sessions**: server-side. Opaque 256-bit random token in an `HttpOnly; Secure; SameSite=Lax` cookie (Secure relaxed only for loopback development); only the SHA-256 hash is stored in PostgreSQL, with absolute expiry (30 days) and revocation on logout, password change, or operator disable. Session tokens are never logged.
+- **Two-factor authentication**: TOTP (RFC 6238, SHA-1, 30-second step, 6 digits, ±1 step drift) via authenticator apps. Optional for `normal`/`unlimited`, **mandatory for `admin`** capabilities. Secrets are encrypted at rest (AES-256-GCM, key from `AUTH_SECRET_KEY` env) and never logged. Enabling shows 10 single-use recovery codes exactly once; they are stored SHA-256-hashed. Login with 2FA uses a short-lived (5-minute), single-use pending token; at most 5 code attempts per pending token.
+- **Brute-force protection**: auth endpoints are rate-limited per IP (sliding window) and failed logins per account trigger a temporary lockout; TOTP attempts are bounded per pending token. Login responses are uniform (no account-existence oracle).
+- **Browser identity**: first-party opaque random browser-ID cookie (`HttpOnly; SameSite=Lax`, 1 year) set on first contact; IP addresses are never stored raw — only HMAC-SHA256 hashes keyed by `AUTH_SECRET_KEY`.
+- **WebSocket tickets** bind to the account session when authenticated (`u:<user-id>` scope) and to the browser ID otherwise (`a:<hash>` scope), per section 9.
+- **Analysis results remain publicly readable by opaque ID** (shareable links, section 11); authentication gates *creating work*, not *reading results*.
+- The first admin and any `unlimited` accounts are created with the operator CLI (`cmd/api -create-user`), which prompts for the password with hidden input; credentials never appear in env files or process listings.
+- An administrator panel is explicitly **out of scope** for this change; only the role, its quota, and the mandatory-2FA gate are implemented, with an authorization helper ready for the panel.
+
 ## 10. React frontend
 
 Implement an explicit UI state machine:
@@ -430,6 +461,15 @@ Requirements:
 | `POST /api/analyses/{id}/reanalyze` | Enqueue a user-requested rescan only at or after the server-computed 14-day `rescan_available_at`, with authorization, rate limits, domain-block checks, and active-job deduplication |
 | `POST /api/analyses/{id}/ws-ticket` | Issue a short-lived scoped WebSocket ticket with strict rate limits |
 | `GET /ws` | Upgrade an authorized WebSocket connection |
+| `POST /api/auth/register` | Create a `normal` account (email + password) and start a session |
+| `POST /api/auth/login` | Password login; returns a short-lived pending token when TOTP is enabled |
+| `POST /api/auth/totp` | Complete a pending login with a TOTP or recovery code |
+| `POST /api/auth/logout` | Revoke the current session |
+| `GET /api/auth/me` | Current identity, role, 2FA state, and today's quota usage |
+| `POST /api/auth/totp/setup` | Begin TOTP enrollment (returns secret + otpauth URI) |
+| `POST /api/auth/totp/enable` | Verify the first code, enable TOTP, return one-time recovery codes |
+| `POST /api/auth/totp/disable` | Disable TOTP (password or code required) |
+| `POST /api/auth/password` | Change password (current password required); revokes other sessions |
 | `GET /healthz` | Liveness probe without external dependencies |
 | `GET /readyz` | Readiness probe including database connectivity |
 
@@ -630,3 +670,8 @@ Branch protection must require the unit-test jobs and prevent merging when requi
 - [ ] Unit tests are mandatory and all required GitHub Actions checks pass.
 - [ ] Git history consists of small, buildable, logically scoped commits.
 - [ ] Backup restoration, secret redaction, and incident rollback have been rehearsed.
+- [ ] Anonymous submissions are limited to 3 per UTC day against both IP and browser-ID counters, with atomic charging and `429` + `quota_reset_at` on excess.
+- [ ] `normal` accounts are limited to 30 per UTC day; `unlimited` and `admin` are not limited; cache hits never consume quota.
+- [ ] Passwords are argon2id-hashed, sessions are opaque server-side tokens stored only as hashes, and TOTP secrets are encrypted at rest; none appear in logs.
+- [ ] TOTP login, recovery codes, brute-force lockouts, and mandatory admin 2FA are tested, including attempt bounds.
+- [ ] Auth endpoints are rate-limited and return uniform login responses (no account-existence oracle).

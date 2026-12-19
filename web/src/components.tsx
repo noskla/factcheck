@@ -3,8 +3,17 @@
 // (dark theme, mono labels, accent bars); layout classes live in styles.css.
 
 import { useEffect, useState } from "react";
-import type { AnalysisResponse, SourceDTO } from "./api";
-import { formatTimestamp } from "./api";
+import type { AnalysisResponse, Role, SourceDTO } from "./api";
+import {
+  changePassword,
+  completeTOTPLogin,
+  formatTimestamp,
+  login,
+  register,
+  totpDisable,
+  totpEnable,
+  totpSetup,
+} from "./api";
 import { content } from "./content";
 import type { HistoryEntry } from "./history";
 import type { State } from "./stateMachine";
@@ -540,6 +549,520 @@ export function RejectionPanel({
       {result.attempted_at && <Timestamp iso={result.attempted_at} label={content.attemptedAtLabel} />}
       <p>{content.rejectionExplain}</p>
       {cooldown && <RescanButton cooldown={cooldown} onRescan={onRescan} />}
+    </section>
+  );
+}
+
+/* ---------- Accounts, sessions, 2FA, quotas (PLAN.md §9b) ---------- */
+
+/** AuthInfo is the resolved identity + quota state shown in the UI. */
+export interface AuthInfo {
+  loaded: boolean;
+  authenticated: boolean;
+  email?: string;
+  role: Role;
+  totpEnabled: boolean;
+  quotaUsed: number;
+  quotaLimit: number; // 0 = unlimited
+  quotaResetAt?: string;
+}
+
+/** QuotaText renders the daily quota line for the current identity. */
+export function QuotaText({ auth }: { auth: AuthInfo }) {
+  if (!auth.loaded) return null;
+  if (auth.quotaLimit === 0) {
+    return <span className="auth__quota">{content.quotaUnlimited}</span>;
+  }
+  const text = auth.authenticated
+    ? content.quotaUser(auth.quotaUsed, auth.quotaLimit)
+    : content.quotaAnonymous(auth.quotaUsed, auth.quotaLimit);
+  return (
+    <span className="auth__quota">
+      {text}
+      {auth.quotaResetAt && (
+        <span className="auth__quota-reset"> · {content.quotaResetsAt(formatTimestamp(auth.quotaResetAt))}</span>
+      )}
+    </span>
+  );
+}
+
+/** AuthBar is the sidebar account section: status, quota, and actions. */
+export function AuthBar({
+  auth,
+  onSignIn,
+  onRegister,
+  onAccount,
+  onSignOut,
+}: {
+  auth: AuthInfo;
+  onSignIn: () => void;
+  onRegister: () => void;
+  onAccount: () => void;
+  onSignOut: () => void;
+}) {
+  return (
+    <div className="auth" aria-label={content.accountTitle}>
+      {auth.authenticated ? (
+        <>
+          <p className="auth__email">{auth.email}</p>
+          <p className="auth__role">
+            {content.roleLabel}: {content.roleNames[auth.role] ?? auth.role}
+          </p>
+          <QuotaText auth={auth} />
+          <div className="auth__actions">
+            <button type="button" className="button button--small" onClick={onAccount}>
+              {content.account}
+            </button>
+            <button type="button" className="button button--small" onClick={onSignOut}>
+              {content.signOut}
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <QuotaText auth={auth} />
+          <div className="auth__actions">
+            <button type="button" className="button button--small" onClick={onSignIn}>
+              {content.signIn}
+            </button>
+            <button type="button" className="button button--small" onClick={onRegister}>
+              {content.register}
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Modal shell: overlay + dialog with Escape-to-close and labelled title. */
+function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div
+        className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal__head">
+          <h2 className="modal__title">{title}</h2>
+          <button type="button" className="modal__close" aria-label={content.closeLabel} onClick={onClose}>
+            ×
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** AuthModal handles sign-in and registration, including the TOTP step. */
+export function AuthModal({
+  mode,
+  onClose,
+  onAuthenticated,
+  onSwitchMode,
+}: {
+  mode: "login" | "register";
+  onClose: () => void;
+  onAuthenticated: () => void;
+  onSwitchMode: (mode: "login" | "register") => void;
+}) {
+  const [step, setStep] = useState<"credentials" | "totp">("credentials");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [pendingToken, setPendingToken] = useState("");
+  const [code, setCode] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submitCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (mode === "register" && password !== confirm) {
+      setError(content.passwordMismatch);
+      return;
+    }
+    setBusy(true);
+    try {
+      if (mode === "register") {
+        await register(email, password);
+        onAuthenticated();
+        onClose();
+        return;
+      }
+      const res = await login(email, password);
+      if (res.status === "totp_required" && res.pending_token) {
+        setPendingToken(res.pending_token);
+        setStep("totp");
+        return;
+      }
+      onAuthenticated();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : content.authErrorGeneric);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitTOTP = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      await completeTOTPLogin(pendingToken, code);
+      onAuthenticated();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : content.authErrorGeneric);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={step === "totp" ? content.totpStepTitle : mode === "login" ? content.loginTitle : content.registerTitle}
+      onClose={onClose}
+    >
+      {step === "totp" ? (
+        <form onSubmit={submitTOTP} className="modal__form">
+          <p className="modal__hint">{content.totpStepBody}</p>
+          <label className="field">
+            <span>{content.totpCodeLabel}</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              autoFocus
+              required
+            />
+          </label>
+          {error && <p role="alert" className="field-error">{error}</p>}
+          <div className="modal__actions">
+            <button type="button" className="button" onClick={() => setStep("credentials")} disabled={busy}>
+              {content.backToLogin}
+            </button>
+            <button type="submit" className="button button--primary" disabled={busy}>
+              {content.totpSubmit}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <form onSubmit={submitCredentials} className="modal__form">
+          <label className="field">
+            <span>{content.emailLabel}</span>
+            <input
+              type="email"
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              autoFocus
+              required
+            />
+          </label>
+          <label className="field">
+            <span>{content.passwordLabel}</span>
+            <input
+              type="password"
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              minLength={12}
+            />
+          </label>
+          {mode === "register" && (
+            <>
+              <label className="field">
+                <span>{content.confirmPasswordLabel}</span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirm}
+                  onChange={(e) => setConfirm(e.target.value)}
+                  required
+                  minLength={12}
+                />
+              </label>
+              <p className="modal__hint">{content.passwordHint}</p>
+            </>
+          )}
+          {error && <p role="alert" className="field-error">{error}</p>}
+          <div className="modal__actions">
+            <button
+              type="button"
+              className="button button--link"
+              onClick={() => onSwitchMode(mode === "login" ? "register" : "login")}
+              disabled={busy}
+            >
+              {mode === "login" ? content.noAccount : content.haveAccount}
+            </button>
+            <button type="submit" className="button button--primary" disabled={busy}>
+              {mode === "login" ? content.loginSubmit : content.registerSubmit}
+            </button>
+          </div>
+        </form>
+      )}
+    </Modal>
+  );
+}
+
+/** AccountModal shows profile, quota, 2FA management, and password change. */
+export function AccountModal({
+  auth,
+  onClose,
+  onChanged,
+}: {
+  auth: AuthInfo;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const [setup, setSetup] = useState<{ secret: string; uri: string } | null>(null);
+  const [setupCode, setSetupCode] = useState("");
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+  const [disableVerification, setDisableVerification] = useState("");
+  const [oldPassword, setOldPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmNew, setConfirmNew] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const run = async (fn: () => Promise<void>) => {
+    setError("");
+    setNotice("");
+    setBusy(true);
+    try {
+      await fn();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : content.authErrorGeneric);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startSetup = () =>
+    run(async () => {
+      const res = await totpSetup();
+      setSetup({ secret: res.secret, uri: res.otpauth_uri });
+    });
+
+  const enableTOTP = () =>
+    run(async () => {
+      const res = await totpEnable(setupCode);
+      setRecoveryCodes(res.recovery_codes);
+      setSetup(null);
+      setSetupCode("");
+      onChanged();
+    });
+
+  const disableTOTP = () =>
+    run(async () => {
+      await totpDisable(disableVerification);
+      setDisableVerification("");
+      onChanged();
+    });
+
+  const submitPasswordChange = () =>
+    run(async () => {
+      if (newPassword !== confirmNew) {
+        setError(content.passwordMismatch);
+        return;
+      }
+      await changePassword(oldPassword, newPassword);
+      setOldPassword("");
+      setNewPassword("");
+      setConfirmNew("");
+      setNotice(content.passwordChanged);
+    });
+
+  return (
+    <Modal title={content.accountTitle} onClose={onClose}>
+      <div className="modal__body">
+        {recoveryCodes ? (
+          <section className="account__section">
+            <h3>{content.recoveryCodesTitle}</h3>
+            <p className="modal__hint">{content.recoveryCodesBody}</p>
+            <ul className="recovery-codes">
+              {recoveryCodes.map((c) => (
+                <li key={c}>
+                  <code>{c}</code>
+                </li>
+              ))}
+            </ul>
+            <div className="modal__actions">
+              <button
+                type="button"
+                className="button button--primary"
+                onClick={() => {
+                  setRecoveryCodes(null);
+                  onClose();
+                }}
+              >
+                {content.recoveryCodesDone}
+              </button>
+            </div>
+          </section>
+        ) : (
+          <>
+            <section className="account__section">
+              <h3>{content.accountTitle}</h3>
+              <p>
+                <strong>{content.emailLabel}:</strong> {auth.email}
+              </p>
+              <p>
+                <strong>{content.roleLabel}:</strong> {content.roleNames[auth.role] ?? auth.role}
+              </p>
+              <p>
+                <QuotaText auth={auth} />
+              </p>
+              {auth.role === "admin" && !auth.totpEnabled && (
+                <p role="alert" className="field-error">
+                  {content.adminTotpWarning}
+                </p>
+              )}
+            </section>
+
+            <section className="account__section">
+              <h3>{content.securityTitle}</h3>
+              <p>{auth.totpEnabled ? content.totpStatusEnabled : content.totpStatusDisabled}</p>
+              {error && <p role="alert" className="field-error">{error}</p>}
+              {notice && <p role="status" className="field-ok">{notice}</p>}
+              {!auth.totpEnabled && !setup && (
+                <button type="button" className="button" onClick={startSetup} disabled={busy}>
+                  {content.totpSetupButton}
+                </button>
+              )}
+              {!auth.totpEnabled && setup && (
+                <div className="account__setup">
+                  <p className="modal__hint">{content.totpSetupStepBody}</p>
+                  <p>
+                    <strong>{content.totpSecretLabel}:</strong> <code>{setup.secret}</code>
+                  </p>
+                  <p>
+                    <a href={setup.uri} target="_blank" rel="noopener noreferrer">
+                      {content.totpLinkLabel}
+                    </a>
+                  </p>
+                  <label className="field">
+                    <span>{content.totpCodeLabel}</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      value={setupCode}
+                      onChange={(e) => setSetupCode(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <button type="button" className="button button--primary" onClick={enableTOTP} disabled={busy}>
+                    {content.totpEnableSubmit}
+                  </button>
+                </div>
+              )}
+              {auth.totpEnabled && (
+                <div className="account__setup">
+                  <p className="modal__hint">{content.totpDisableHint}</p>
+                  <label className="field">
+                    <span>{content.passwordLabel} / {content.totpCodeLabel}</span>
+                    <input
+                      type="text"
+                      value={disableVerification}
+                      onChange={(e) => setDisableVerification(e.target.value)}
+                    />
+                  </label>
+                  <button type="button" className="button" onClick={disableTOTP} disabled={busy}>
+                    {content.totpDisableButton}
+                  </button>
+                </div>
+              )}
+            </section>
+
+            <section className="account__section">
+              <h3>{content.changePasswordTitle}</h3>
+              <label className="field">
+                <span>{content.currentPasswordLabel}</span>
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={oldPassword}
+                  onChange={(e) => setOldPassword(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>{content.newPasswordLabel}</span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  minLength={12}
+                />
+              </label>
+              <label className="field">
+                <span>{content.confirmPasswordLabel}</span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirmNew}
+                  onChange={(e) => setConfirmNew(e.target.value)}
+                  minLength={12}
+                />
+              </label>
+              <button type="button" className="button" onClick={submitPasswordChange} disabled={busy}>
+                {content.changePasswordSubmit}
+              </button>
+            </section>
+          </>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/** QuotaNotice is the 429 panel shown under the URL form. */
+export function QuotaNotice({
+  limit,
+  used,
+  resetAt,
+  onSignIn,
+  onClose,
+}: {
+  limit: number;
+  used: number;
+  resetAt?: string;
+  onSignIn: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <section className="panel panel--warn quota-notice" role="alert">
+      <h2>{content.rateLimitedTitle}</h2>
+      <p>{content.rateLimitedBody(limit, resetAt ? formatTimestamp(resetAt) : "")}</p>
+      <p className="modal__hint">
+        {content.quotaUser(used, limit)}
+      </p>
+      <div className="modal__actions">
+        <button type="button" className="button button--primary" onClick={onSignIn}>
+          {content.signIn}
+        </button>
+        <button type="button" className="button" onClick={onClose}>
+          {content.closeLabel}
+        </button>
+      </div>
     </section>
   );
 }

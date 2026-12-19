@@ -43,7 +43,42 @@ The worker defaults to `PROVIDERS=fake`: deterministic local providers, no API
 keys needed. The SSRF-safe fetcher is real — submitted URLs are actually
 fetched after passing public-IP, scheme, and blocklist checks.
 
-### Real providers
+#
+## Accounts, 2FA, and daily quotas
+
+The API now has user accounts with three roles and per-UTC-day analysis
+quotas (PLAN.md §9b, docs/adr/0006):
+
+| Identity | Daily quota |
+| --- | --- |
+| Anonymous (IP + browser-ID cookie, both HMAC-hashed) | 3 |
+| `normal` (self-registered) | 30 |
+| `unlimited` / `admin` (operator-created) | unlimited |
+
+Only submissions that start or attach to real work consume quota; cache hits
+are free. Over-limit submissions receive `429` with `quota_limit`,
+`quota_used`, and `quota_reset_at`.
+
+- **Auth**: argon2id passwords, server-side sessions (opaque token in an
+  HttpOnly/Secure/SameSite=Lax cookie, only SHA-256 hashes stored), TOTP
+  two-factor authentication (RFC 6238, mandatory for admin capabilities)
+  with single-use recovery codes, brute-force lockouts, and uniform login
+  responses.
+- **Required env**: `AUTH_SECRET_KEY` (base64 of 32 random bytes;
+  `openssl rand -base64 32`) — the API refuses to start without it. See
+  `.env.example`.
+- **Operator CLI** (prompts for the password with hidden input):
+
+```bash
+go run ./cmd/api -create-user you@example.com -role admin
+go run ./cmd/api -create-user friend@example.com -role unlimited
+go run ./cmd/api -reset-password you@example.com
+```
+
+No SMTP provider is configured, so there is no email verification or
+self-service password reset yet; the operator CLI covers account recovery.
+
+## Real providers
 
 Copy `.env.example` to `.env` and fill in keys, then run with
 `PROVIDERS=real`. Both commands load `.env` automatically (existing

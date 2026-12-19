@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -14,10 +16,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
 	"factcheck/internal/analysis"
+	"factcheck/internal/auth"
 	"factcheck/internal/config"
 	"factcheck/internal/favicon"
 	"factcheck/internal/fetcher"
@@ -27,12 +29,14 @@ import (
 
 type apiServer struct {
 	service       *analysis.Service
+	auth          *auth.Service
 	hub           *ws.Hub
 	tickets       *ws.TicketStore
 	favicons      *favicon.Service
 	upgrader      websocket.Upgrader
 	allowOrigins  []string
 	allowLoopback bool
+	trustProxy    bool
 	logger        *slog.Logger
 }
 
@@ -40,6 +44,11 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	createUserEmail := flag.String("create-user", "", "create an account with this email, prompt for a password, and exit")
+	createUserRole := flag.String("role", "normal", "role for -create-user: normal|unlimited|admin")
+	resetPasswordEmail := flag.String("reset-password", "", "reset this account's password (prompts), revoke its sessions, and exit")
+	flag.Parse()
 
 	if err := config.LoadEnvFile(getenv("ENV_FILE", ".env")); err != nil {
 		logger.Error("load env file", "error", err)
@@ -61,9 +70,31 @@ func main() {
 		os.Exit(1)
 	}
 
+	authKey, err := loadAuthKey()
+	if err != nil {
+		logger.Error("auth key", "error", err)
+		os.Exit(1)
+	}
+	authSvc, err := auth.NewService(db, auth.RealClock{}, authKey, logger)
+	if err != nil {
+		logger.Error("auth service", "error", err)
+		os.Exit(1)
+	}
+
+	// Operator CLI paths exit before the server starts.
+	if *createUserEmail != "" {
+		runCreateUser(ctx, authSvc, *createUserEmail, *createUserRole)
+		return
+	}
+	if *resetPasswordEmail != "" {
+		runResetPassword(ctx, authSvc, *resetPasswordEmail)
+		return
+	}
+
 	tickets := ws.NewTicketStore(ws.TicketTTL)
 	hub := ws.NewHub(db)
 	service := analysis.NewService(db, analysis.NewRealClock(), tickets)
+	service.Quota = authSvc
 
 	// Publisher site icons: fetched server-side through the SSRF-safe
 	// fetcher (same protections as the worker's) and cached in memory. Only
@@ -85,12 +116,14 @@ func main() {
 
 	s := &apiServer{
 		service:       service,
+		auth:          authSvc,
 		hub:           hub,
 		tickets:       tickets,
 		favicons:      favicons,
 		logger:        logger,
 		allowOrigins:  strings.Split(getenv("ALLOWED_ORIGINS", ""), ","),
 		allowLoopback: getenv("ALLOW_LOOPBACK_ORIGINS", "true") == "true",
+		trustProxy:    getenv("TRUST_PROXY", "false") == "true",
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
@@ -107,6 +140,18 @@ func main() {
 	mux.HandleFunc("POST /api/analyses/{id}/ws-ticket", s.handleTicket)
 	mux.HandleFunc("GET /api/publishers/{domain}/favicon", s.handlePublisherFavicon)
 	mux.HandleFunc("GET /ws", s.handleWS)
+
+	// Account and session endpoints (PLAN.md §9b).
+	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
+	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/auth/totp", s.handleTOTPLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	mux.HandleFunc("GET /api/auth/me", s.handleMe)
+	mux.HandleFunc("POST /api/auth/totp/setup", s.handleTOTPSetup)
+	mux.HandleFunc("POST /api/auth/totp/enable", s.handleTOTPEnable)
+	mux.HandleFunc("POST /api/auth/totp/disable", s.handleTOTPDisable)
+	mux.HandleFunc("POST /api/auth/password", s.handlePasswordChange)
+
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"status": "ok"})
 	})
@@ -118,8 +163,10 @@ func main() {
 		writeJSON(w, 200, map[string]string{"status": "ready"})
 	})
 
-	// Security headers + strict CSP on all responses.
-	handler := securityHeaders(s.rateLimit(mux))
+	// Security headers + strict CSP on all responses; Origin check on
+	// state-changing API calls; identity resolution (session or anonymous
+	// IP+browser) into the request context.
+	handler := securityHeaders(s.originCheck(s.identity(s.rateLimit(mux))))
 
 	httpServer := &http.Server{
 		Addr:              addr,
@@ -155,8 +202,7 @@ func (s *apiServer) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "invalid request body"})
 		return
 	}
-	subscriber := subscriberID(r)
-	resp, code, err := s.service.Submit(r.Context(), req.URL, subscriber)
+	resp, code, err := s.service.Submit(r.Context(), req.URL, callerFrom(r))
 	if err != nil {
 		if code == 400 {
 			writeJSON(w, code, map[string]string{"error": err.Error()})
@@ -183,8 +229,7 @@ func (s *apiServer) handleGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *apiServer) handleReanalyze(w http.ResponseWriter, r *http.Request) {
-	subscriber := subscriberID(r)
-	resp, code, err := s.service.Reanalyze(r.Context(), r.PathValue("id"), subscriber)
+	resp, code, err := s.service.Reanalyze(r.Context(), r.PathValue("id"), callerFrom(r))
 	if err != nil {
 		// Early rescan: return the eligibility payload with rescan_available_at.
 		if resp != nil {
@@ -198,8 +243,7 @@ func (s *apiServer) handleReanalyze(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *apiServer) handleTicket(w http.ResponseWriter, r *http.Request) {
-	subscriber := subscriberID(r)
-	ticket, code, err := s.service.IssueTicket(r.Context(), r.PathValue("id"), subscriber)
+	ticket, code, err := s.service.IssueTicket(r.Context(), r.PathValue("id"), callerFrom(r).ScopeKey)
 	if err != nil {
 		writeJSON(w, code, map[string]string{"error": "cannot issue ticket"})
 		return
@@ -346,6 +390,86 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+// originCheck rejects state-changing API calls whose Origin header is present
+// but not allowlisted (CSRF defense in depth on top of SameSite=Lax cookies).
+// Requests without an Origin header are non-browser clients (curl, scripts),
+// which CSRF cannot target, so they pass.
+func (s *apiServer) originCheck(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				if origin := r.Header.Get("Origin"); origin != "" &&
+					!ws.AllowedOrigin(origin, s.allowOrigins, s.allowLoopback) {
+					writeJSON(w, 403, map[string]string{"error": "forbidden origin"})
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// callerCtxKey is the context key for the resolved request identity.
+type callerCtxKey struct{}
+
+// identity resolves every request to an auth.Caller: the session user when a
+// valid session cookie is present, otherwise an anonymous identity built from
+// the HMAC-hashed client IP and browser-ID cookie. On first contact it mints a
+// browser ID and sets the cookie so the current request already counts
+// against it.
+func (s *apiServer) identity(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller := s.resolveCaller(w, r)
+		ctx := context.WithValue(r.Context(), callerCtxKey{}, caller)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// callerFrom returns the identity resolved by the identity middleware.
+func callerFrom(r *http.Request) auth.Caller {
+	if c, ok := r.Context().Value(callerCtxKey{}).(auth.Caller); ok {
+		return c
+	}
+	return auth.Caller{Role: auth.RoleAnonymous}
+}
+
+// resolveCaller builds the request identity (see identity).
+func (s *apiServer) resolveCaller(w http.ResponseWriter, r *http.Request) auth.Caller {
+	if tok, err := r.Cookie(sessionCookieName); err == nil && tok.Value != "" {
+		if user, err := s.auth.ValidateSessionToken(r.Context(), tok.Value); err == nil {
+			return auth.UserCaller(user)
+		}
+	}
+	ipHash := s.auth.HashIP(clientIP(r, s.trustProxy))
+	browserID := ""
+	if c, err := r.Cookie(browserCookieName); err == nil && c.Value != "" {
+		browserID = c.Value
+	} else if id, err := auth.NewBrowserID(); err == nil {
+		browserID = id
+		http.SetCookie(w, s.browserCookie(r, id))
+	}
+	browserHash := ""
+	if browserID != "" {
+		browserHash = s.auth.HashBrowserID(browserID)
+	}
+	return auth.AnonymousCaller(ipHash, browserHash)
+}
+
+// clientIP returns the client IP, honoring X-Forwarded-For only when the
+// operator explicitly trusts the proxy (TRUST_PROXY=true).
+func clientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			return strings.TrimSpace(strings.Split(xff, ",")[0])
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
 // rateLimit is a simple per-IP sliding-window limiter for submissions and
 // ticket issuance.
 func (s *apiServer) rateLimit(next http.Handler) http.Handler {
@@ -353,15 +477,6 @@ func (s *apiServer) rateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		next.ServeHTTP(w, r)
 	})
-}
-
-// subscriberID returns an opaque subscriber identifier. When authentication is
-// added, this binds to the user session instead.
-func subscriberID(r *http.Request) string {
-	if c, err := r.Cookie("fc_subscriber"); err == nil && c.Value != "" {
-		return c.Value
-	}
-	return uuid.NewString()
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

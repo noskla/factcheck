@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
+  fetchMe,
   getAnalysis,
   issueTicket,
+  logout,
   reanalyze,
   submitUrl,
   type AnalysisResponse,
   type ProgressEvent,
 } from "./api";
 import {
+  AccountModal,
+  AuthBar,
+  AuthModal,
   HistoryList,
   Icon,
   ProgressView,
+  QuotaNotice,
   RejectionPanel,
   ResultView,
   UrlForm,
+  type AuthInfo,
 } from "./components";
 import { content } from "./content";
 import { loadHistory, saveHistoryEntry, type HistoryEntry } from "./history";
@@ -21,6 +28,16 @@ import { analysisIdFromPath, pushAnalysis, pushHome } from "./router";
 import { initialState, reducer, type State } from "./stateMachine";
 
 const WS_BASE = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
+
+/** Anonymous auth state shown before /api/auth/me resolves. */
+const anonymousAuth: AuthInfo = {
+  loaded: false,
+  authenticated: false,
+  role: "anonymous",
+  totpEnabled: false,
+  quotaUsed: 0,
+  quotaLimit: 0,
+};
 
 /** Bounded exponential backoff for WebSocket reconnects. */
 function backoffMs(attempt: number): number {
@@ -31,6 +48,10 @@ function backoffMs(attempt: number): number {
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
+  const [auth, setAuth] = useState<AuthInfo>(anonymousAuth);
+  const [authModal, setAuthModal] = useState<"login" | "register" | null>(null);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [quotaNotice, setQuotaNotice] = useState<{ limit: number; used: number; resetAt?: string } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectAttempt = useRef(0);
   const reconnectTimer = useRef<number | null>(null);
@@ -129,6 +150,40 @@ export default function App() {
 
   useEffect(() => () => closeSocket(), [closeSocket]);
 
+  /** Refreshes the identity + quota state from the backend (authoritative). */
+  const refreshMe = useCallback(async () => {
+    try {
+      const me = await fetchMe();
+      setAuth({
+        loaded: true,
+        authenticated: me.authenticated,
+        email: me.email,
+        role: me.role,
+        totpEnabled: me.totp_enabled,
+        quotaUsed: me.quota_used,
+        quotaLimit: me.quota_limit,
+        quotaResetAt: me.quota_reset_at,
+      });
+    } catch {
+      setAuth({ ...anonymousAuth, loaded: true });
+    }
+  }, []);
+
+  // Initial identity load ( StrictMode-safe: double fetch is idempotent ).
+  useEffect(() => {
+    void refreshMe();
+  }, [refreshMe]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await logout();
+    } catch {
+      // Even on network failure the local state returns to anonymous.
+    }
+    setAccountOpen(false);
+    await refreshMe();
+  }, [refreshMe]);
+
   /** Loads an existing analysis by id (shared link, history entry, or browser
    * navigation). Never starts a new scan; follows live progress when the
    * analysis is still queued/running. */
@@ -214,9 +269,21 @@ export default function App() {
   const handleSubmit = useCallback(
     async (url: string) => {
       closeSocket();
+      setQuotaNotice(null);
       dispatch({ type: "SUBMIT", url });
       try {
-        const { resp } = await submitUrl(url);
+        const { resp, httpStatus } = await submitUrl(url);
+        if (httpStatus === 429) {
+          // Daily quota exhausted: show the notice instead of an analysis.
+          dispatch({ type: "RESET" });
+          setQuotaNotice({
+            limit: resp.quota_limit ?? 0,
+            used: resp.quota_used ?? 0,
+            resetAt: resp.quota_reset_at,
+          });
+          void refreshMe();
+          return;
+        }
         dispatch({ type: "SUBMIT_RESULT", resp });
         if (resp.analysis_id) pushAnalysis(resp.analysis_id);
         if (
@@ -224,6 +291,10 @@ export default function App() {
           resp.analysis_id
         ) {
           void connectProgress(resp.analysis_id, resp.ticket);
+        }
+        // Real work started: the quota counter moved; refresh the display.
+        if (resp.status === "queued" || resp.status === "running") {
+          void refreshMe();
         }
       } catch (e) {
         pushHome();
@@ -233,7 +304,7 @@ export default function App() {
         });
       }
     },
-    [closeSocket, connectProgress],
+    [closeSocket, connectProgress, refreshMe],
   );
 
   const handleRescan = useCallback(async () => {
@@ -278,10 +349,27 @@ export default function App() {
             {content.navAnalyze}
           </button>
         </nav>
+        <AuthBar
+          auth={auth}
+          onSignIn={() => setAuthModal("login")}
+          onRegister={() => setAuthModal("register")}
+          onAccount={() => setAccountOpen(true)}
+          onSignOut={() => void handleSignOut()}
+        />
       </aside>
 
       <main className="main">
         <UrlForm onSubmit={handleSubmit} busy={busy} />
+
+        {quotaNotice && (
+          <QuotaNotice
+            limit={quotaNotice.limit}
+            used={quotaNotice.used}
+            resetAt={quotaNotice.resetAt}
+            onSignIn={() => setAuthModal("login")}
+            onClose={() => setQuotaNotice(null)}
+          />
+        )}
 
         {state.phase === "idle" && <HistoryList entries={history} onSelect={handleHistorySelect} />}
 
@@ -330,6 +418,18 @@ export default function App() {
           <p className="app-foot__legal">{content.footerLegal}</p>
         </div>
       </footer>
+
+      {authModal && (
+        <AuthModal
+          mode={authModal}
+          onClose={() => setAuthModal(null)}
+          onAuthenticated={() => void refreshMe()}
+          onSwitchMode={(mode) => setAuthModal(mode)}
+        />
+      )}
+      {accountOpen && auth.authenticated && (
+        <AccountModal auth={auth} onClose={() => setAccountOpen(false)} onChanged={() => void refreshMe()} />
+      )}
     </div>
   );
 }

@@ -23,6 +23,7 @@ import (
 	"log/slog"
 
 	"factcheck/internal/analysis"
+	"factcheck/internal/auth"
 	"factcheck/internal/favicon"
 	"factcheck/internal/fetcher"
 	"factcheck/internal/llm"
@@ -156,7 +157,7 @@ func newHarness(t *testing.T) *harness {
 		t.Skipf("test database unavailable: %v", err)
 	}
 	// Fresh schema per test run: drop and re-migrate.
-	for _, tbl := range []string{"analysis_events", "analysis_sources", "url_rejections", "analyses", "articles", "domain_policy_history", "domains", "schema_migrations"} {
+	for _, tbl := range []string{"analysis_events", "analysis_sources", "url_rejections", "analyses", "articles", "domain_policy_history", "domains", "quota_usage", "recovery_codes", "sessions", "users", "schema_migrations"} {
 		if _, err := db.ExecContext(ctx, `DROP TABLE IF EXISTS `+tbl+` CASCADE`); err != nil {
 			t.Fatalf("drop %s: %v", tbl, err)
 		}
@@ -229,11 +230,18 @@ func (h *harness) runNextJob(ctx context.Context) *storage.Analysis {
 
 func (h *harness) submit(ctx context.Context, url string) (*analysis.SubmitResponse, int) {
 	h.t.Helper()
-	resp, code, err := h.service.Submit(ctx, url, "test-subscriber")
+	resp, code, err := h.service.Submit(ctx, url, testCaller("test-subscriber"))
 	if err != nil && code != 425 {
 		h.t.Fatalf("submit %s: code=%d err=%v", url, code, err)
 	}
 	return resp, code
+}
+
+// testCaller builds a caller for pipeline tests. Role unlimited means quota
+// charging (when configured) never limits these tests; dedicated quota tests
+// construct their own callers.
+func testCaller(scope string) auth.Caller {
+	return auth.Caller{ScopeKey: scope, Role: auth.RoleUnlimited}
 }
 
 // --- Tests ---
@@ -460,7 +468,7 @@ func TestIntegration_RescanCooldownEnforcement(t *testing.T) {
 	h.clock.Set(availableAt.Add(-time.Nanosecond))
 	fetchCalls := h.fetcher.totalCalls()
 	llmCalls := h.llm.Calls
-	respEarly, codeEarly, errEarly := h.service.Reanalyze(ctx, analysisID, "sub")
+	respEarly, codeEarly, errEarly := h.service.Reanalyze(ctx, analysisID, testCaller("sub"))
 	if codeEarly != 425 {
 		t.Fatalf("early rescan: code=%d, want 425 (err=%v)", codeEarly, errEarly)
 	}
@@ -484,7 +492,7 @@ func TestIntegration_RescanCooldownEnforcement(t *testing.T) {
 
 	// 3. Rescan exactly at the boundary: accepted, enqueues exactly one job.
 	h.clock.Set(availableAt)
-	respAt, codeAt, errAt := h.service.Reanalyze(ctx, analysisID, "sub")
+	respAt, codeAt, errAt := h.service.Reanalyze(ctx, analysisID, testCaller("sub"))
 	if errAt != nil || codeAt != 202 {
 		t.Fatalf("boundary rescan: code=%d err=%v, want 202", codeAt, errAt)
 	}
@@ -493,7 +501,7 @@ func TestIntegration_RescanCooldownEnforcement(t *testing.T) {
 	}
 
 	// 4. Repeated clicks attach to the same job (deduplication).
-	respAgain, codeAgain, _ := h.service.Reanalyze(ctx, analysisID, "sub2")
+	respAgain, codeAgain, _ := h.service.Reanalyze(ctx, analysisID, testCaller("sub2"))
 	if codeAgain != 202 || respAgain.AnalysisID != respAt.AnalysisID {
 		t.Fatalf("repeated rescan click must attach to the same job: %q vs %q", respAgain.AnalysisID, respAt.AnalysisID)
 	}
@@ -532,7 +540,7 @@ func TestIntegration_RescanSupersedesRejectionPreservingHistory(t *testing.T) {
 
 	// Before cooldown: rescan rejected.
 	h.clock.Set(availableAt.Add(-time.Minute))
-	if _, code, _ := h.service.Reanalyze(ctx, resp.AnalysisID, "sub"); code != 425 {
+	if _, code, _ := h.service.Reanalyze(ctx, resp.AnalysisID, testCaller("sub")); code != 425 {
 		t.Fatalf("early rescan of rejection: code=%d, want 425", code)
 	}
 
@@ -540,7 +548,7 @@ func TestIntegration_RescanSupersedesRejectionPreservingHistory(t *testing.T) {
 	h.clock.Set(availableAt)
 	h.fetcher.setDoc(url, 200, "text/html", articleBody)
 	h.programEvidence(3)
-	_, code2, err2 := h.service.Reanalyze(ctx, resp.AnalysisID, "sub")
+	_, code2, err2 := h.service.Reanalyze(ctx, resp.AnalysisID, testCaller("sub"))
 	if err2 != nil || code2 != 202 {
 		t.Fatalf("eligible rescan: code=%d err=%v", code2, err2)
 	}
@@ -580,7 +588,7 @@ func TestIntegration_ConcurrentSubmissionsOneJob(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			resp, code, err := h.service.Submit(ctx, url, fmt.Sprintf("sub-%d", i))
+			resp, code, err := h.service.Submit(ctx, url, testCaller(fmt.Sprintf("sub-%d", i)))
 			if err != nil {
 				t.Errorf("submit %d: %v", i, err)
 				return

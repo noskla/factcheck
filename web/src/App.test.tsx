@@ -91,12 +91,56 @@ function rejectionResponse(overrides: Partial<AnalysisResponse> = {}): AnalysisR
   };
 }
 
+// --- Fetch mock harness ---
+//
+// App fetches /api/auth/me on mount (identity + quota). The me call bypasses
+// the once-queue so tests can queue responses for their own requests; tests
+// override the me payload with setMe().
+
+const anonymousMe = {
+  authenticated: false,
+  role: "anonymous",
+  totp_enabled: false,
+  quota_used: 0,
+  quota_limit: 3,
+  quota_reset_at: "2026-01-02T00:00:00Z",
+};
+
+let meResponse: unknown = anonymousMe;
+let onceQueue: Response[] = [];
+
+function setMe(body: unknown) {
+  meResponse = body;
+}
+
+/** Queues a response for the next non-me fetch call. */
 function mockFetchOnce(body: unknown, status = 200) {
-  vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(body, status));
+  onceQueue.push(jsonResponse(body, status));
+}
+
+/** All fetch call URLs except the identity refresh. */
+function apiCalls(): string[] {
+  return vi
+    .mocked(fetch)
+    .mock.calls.map((c) => String(c[0]))
+    .filter((u) => !u.includes("/api/auth/me"));
 }
 
 beforeEach(() => {
-  vi.stubGlobal("fetch", vi.fn());
+  meResponse = anonymousMe;
+  onceQueue = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/auth/me")) {
+        return jsonResponse(meResponse);
+      }
+      const next = onceQueue.shift();
+      if (next) return next;
+      return jsonResponse({ error: "no mock queued" }, 500);
+    }),
+  );
   MockWebSocket.instances = [];
   vi.stubGlobal("WebSocket", MockWebSocket);
   localStorage.clear();
@@ -228,8 +272,7 @@ describe("Shareable analysis URLs", () => {
       await screen.findByRole("heading", { name: "Shared Article" }),
     ).toBeInTheDocument();
     // Exactly one GET of the analysis; no POST /api/analyses (no new scan).
-    const calls = vi.mocked(fetch).mock.calls.map((c) => c[0] as string);
-    expect(calls).toEqual(["/api/analyses/a-9"]);
+    expect(apiCalls()).toEqual(["/api/analyses/a-9"]);
   });
 
   it("follows live progress when a shared link is still queued", async () => {
@@ -246,8 +289,7 @@ describe("Shareable analysis URLs", () => {
     render(<App />);
 
     await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0));
-    const calls = vi.mocked(fetch).mock.calls.map((c) => c[0] as string);
-    expect(calls).toContain("/api/analyses/a-1/ws-ticket");
+    expect(apiCalls()).toContain("/api/analyses/a-1/ws-ticket");
     expect(lastSocket().url).toContain("ticket=t-9");
   });
 
@@ -322,16 +364,17 @@ describe("URL form", () => {
     const form = screen.getByRole("form", { name: content.formLandmark });
     await user.click(within(form).getByRole("button", { name: content.submitButton }));
     expect(await screen.findByRole("alert")).toHaveTextContent(content.invalidUrl);
-    expect(fetch).not.toHaveBeenCalled();
+    expect(apiCalls()).toHaveLength(0);
   });
 
   it("submits a valid URL", async () => {
     mockFetchOnce(successResponse());
     render(<App />);
     await submitUrl();
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
-    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/api/analyses");
+    await waitFor(() => expect(apiCalls()).toHaveLength(1));
+    const call = vi.mocked(fetch).mock.calls.find((c) => String(c[0]) === "/api/analyses");
+    expect(call).toBeDefined();
+    const [, init] = call as [string, RequestInit];
     expect(JSON.parse(init.body as string)).toEqual({ url: "https://example.com/article" });
   });
 });
@@ -619,8 +662,7 @@ describe("rescan button cooldown states", () => {
     await user.click(button);
 
     await waitFor(() => {
-      const calls = vi.mocked(fetch).mock.calls.map((c) => c[0] as string);
-      expect(calls).toContain("/api/analyses/a-1/reanalyze");
+      expect(apiCalls()).toContain("/api/analyses/a-1/reanalyze");
     });
   });
 
@@ -659,7 +701,7 @@ describe("rescan button cooldown states", () => {
     mockFetchOnce(successResponse());
     render(<App />);
     await submitUrl();
-    expect(fetch).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(apiCalls()).toHaveLength(1));
     const button = screen.getByRole("button", { name: content.rescanButton });
     expect(button).toBeDisabled();
   });
@@ -786,5 +828,156 @@ describe("timestamps", () => {
     await submitUrl();
     const time = await screen.findByText((_, el) => el?.tagName === "TIME");
     expect(time).toHaveAttribute("datetime", "2025-06-01T12:00:00Z");
+  });
+});
+
+describe("Accounts, 2FA, and quotas (frontend)", () => {
+  const authedMe = {
+    authenticated: true,
+    email: "user@example.com",
+    role: "normal",
+    totp_enabled: false,
+    quota_used: 5,
+    quota_limit: 30,
+    quota_reset_at: "2026-01-02T00:00:00Z",
+  };
+
+  it("shows the anonymous quota and sign-in actions in the sidebar", async () => {
+    render(<App />);
+    // The identity refresh resolves; the anonymous quota line appears.
+    expect(await screen.findByText(/0 of 3 free analyses used today/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: content.signIn })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: content.register })).toBeInTheDocument();
+  });
+
+  it("signs in with email and password and refreshes identity", async () => {
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: content.signIn }));
+
+    const dialog = screen.getByRole("dialog", { name: content.loginTitle });
+    mockFetchOnce({ status: "ok", user: { email: "user@example.com", role: "normal", totp_enabled: false } });
+    setMe(authedMe);
+    await user.type(within(dialog).getByLabelText(content.emailLabel), "user@example.com");
+    await user.type(within(dialog).getByLabelText(content.passwordLabel), "long enough password");
+    await user.click(within(dialog).getByRole("button", { name: content.loginSubmit }));
+
+    // The dialog closes and the sidebar shows the authenticated identity.
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText("user@example.com")).toBeInTheDocument();
+    expect(screen.getByText(/5 of 30 analyses used today/)).toBeInTheDocument();
+    // The login request carried the credentials.
+    expect(apiCalls()).toContain("/api/auth/login");
+  });
+
+  it("completes a TOTP second factor during login", async () => {
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: content.signIn }));
+    const dialog = screen.getByRole("dialog", { name: content.loginTitle });
+
+    mockFetchOnce({ status: "totp_required", pending_token: "pend-1" });
+    await user.type(within(dialog).getByLabelText(content.emailLabel), "user@example.com");
+    await user.type(within(dialog).getByLabelText(content.passwordLabel), "long enough password");
+    await user.click(within(dialog).getByRole("button", { name: content.loginSubmit }));
+
+    // The TOTP step replaces the credentials form.
+    expect(await screen.findByText(content.totpStepBody)).toBeInTheDocument();
+    mockFetchOnce({ status: "ok" });
+    setMe({ ...authedMe, totp_enabled: true });
+    await user.type(screen.getByLabelText(content.totpCodeLabel), "123456");
+    await user.click(screen.getByRole("button", { name: content.totpSubmit }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(apiCalls()).toContain("/api/auth/totp");
+    expect(await screen.findByText("user@example.com")).toBeInTheDocument();
+  });
+
+  it("shows a login error on bad credentials", async () => {
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: content.signIn }));
+    const dialog = screen.getByRole("dialog");
+    mockFetchOnce({ error: "invalid email or password" }, 401);
+    await user.type(within(dialog).getByLabelText(content.emailLabel), "user@example.com");
+    await user.type(within(dialog).getByLabelText(content.passwordLabel), "wrong password 123");
+    await user.click(within(dialog).getByRole("button", { name: content.loginSubmit }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("invalid email or password");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("validates matching passwords on registration", async () => {
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: content.register }));
+    const dialog = screen.getByRole("dialog", { name: content.registerTitle });
+    await user.type(within(dialog).getByLabelText(content.emailLabel), "new@example.com");
+    await user.type(within(dialog).getByLabelText(content.passwordLabel), "long enough password");
+    await user.type(within(dialog).getByLabelText(content.confirmPasswordLabel), "different password");
+    await user.click(within(dialog).getByRole("button", { name: content.registerSubmit }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(content.passwordMismatch);
+    expect(apiCalls()).not.toContain("/api/auth/register");
+  });
+
+  it("shows the quota notice when the daily limit is exceeded", async () => {
+    render(<App />);
+    mockFetchOnce(
+      {
+        status: "rate_limited",
+        analysis_id: "",
+        bias_applicable: false,
+        source_limit: 100,
+        rescan_cooldown_hours: 336,
+        quota_limit: 3,
+        quota_used: 3,
+        quota_reset_at: "2026-01-02T00:00:00Z",
+      },
+      429,
+    );
+    await submitUrl();
+    expect(await screen.findByText(content.rateLimitedTitle)).toBeInTheDocument();
+    expect(screen.getByText(/You have used all 3 analyses available today/)).toBeInTheDocument();
+    // The notice offers sign-in.
+    const notice = screen.getByRole("alert");
+    expect(within(notice).getByRole("button", { name: content.signIn })).toBeInTheDocument();
+  });
+
+  it("opens the account modal and runs the 2FA setup flow with recovery codes", async () => {
+    setMe(authedMe);
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: content.account }));
+
+    const dialog = screen.getByRole("dialog", { name: content.accountTitle });
+    expect(within(dialog).getByText("user@example.com")).toBeInTheDocument();
+
+    // Start 2FA setup: secret + enrollment link appear.
+    mockFetchOnce({ secret: "JBSWY3DPEHPK3PXP", otpauth_uri: "otpauth://totp/Nexora:user@example.com?secret=JBSWY3DPEHPK3PXP" });
+    await user.click(within(dialog).getByRole("button", { name: content.totpSetupButton }));
+    expect(await within(dialog).findByText("JBSWY3DPEHPK3PXP")).toBeInTheDocument();
+
+    // Enable with the code: recovery codes are shown once.
+    mockFetchOnce({ status: "ok", recovery_codes: ["aaaa-bbbb-cccc", "dddd-eeee-ffff"] });
+    setMe({ ...authedMe, totp_enabled: true });
+    await user.type(within(dialog).getByLabelText(content.totpCodeLabel), "123456");
+    await user.click(within(dialog).getByRole("button", { name: content.totpEnableSubmit }));
+
+    expect(await within(dialog).findByText(content.recoveryCodesTitle)).toBeInTheDocument();
+    expect(within(dialog).getByText("aaaa-bbbb-cccc")).toBeInTheDocument();
+    expect(within(dialog).getByText("dddd-eeee-ffff")).toBeInTheDocument();
+    expect(apiCalls()).toContain("/api/auth/totp/setup");
+    expect(apiCalls()).toContain("/api/auth/totp/enable");
+  });
+
+  it("signs out and returns to the anonymous state", async () => {
+    setMe(authedMe);
+    render(<App />);
+    const user = userEvent.setup();
+    await screen.findByText("user@example.com");
+    mockFetchOnce({ status: "ok" });
+    setMe(anonymousMe);
+    await user.click(screen.getByRole("button", { name: content.signOut }));
+    expect(await screen.findByText(/0 of 3 free analyses used today/)).toBeInTheDocument();
+    expect(apiCalls()).toContain("/api/auth/logout");
   });
 });

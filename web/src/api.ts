@@ -22,8 +22,13 @@ export interface AnalysisResponse {
     | "blocked"
     | "failed"
     | "rescan_not_available"
+    | "rate_limited"
     | "succeeded";
   analysis_id: string;
+  /** Daily quota fields, set on 429 rate_limited responses (PLAN.md §9b). */
+  quota_limit?: number;
+  quota_used?: number;
+  quota_reset_at?: string;
   /** Extracted article title (absent on analyses from before it was stored). */
   title?: string;
   ticket?: string;
@@ -64,6 +69,42 @@ export interface TicketResponse {
   expires_at: string;
 }
 
+// --- Accounts, sessions, 2FA, and quotas (PLAN.md §9b) ---
+
+export type Role = "anonymous" | "normal" | "unlimited" | "admin";
+
+export interface MeResponse {
+  authenticated: boolean;
+  email?: string;
+  role: Role;
+  totp_enabled: boolean;
+  quota_used: number;
+  quota_limit: number; // 0 = unlimited
+  quota_reset_at: string;
+}
+
+export interface AuthUser {
+  email: string;
+  role: Role;
+  totp_enabled: boolean;
+}
+
+export interface LoginResponse {
+  status: "ok" | "totp_required";
+  pending_token?: string;
+  user?: AuthUser;
+}
+
+export interface TOTPSetupResponse {
+  secret: string;
+  otpauth_uri: string;
+}
+
+export interface TOTPEnableResponse {
+  status: string;
+  recovery_codes: string[];
+}
+
 export interface ProgressEvent {
   type: string;
   analysis_id: string;
@@ -98,6 +139,11 @@ export async function submitUrl(url: string): Promise<{ resp: AnalysisResponse; 
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ url }),
   });
+  // 429 rate_limited carries a structured body the UI displays (quota
+  // limit, usage, reset time) instead of throwing.
+  if (res.status === 429) {
+    return { resp: (await res.json()) as AnalysisResponse, httpStatus: 429 };
+  }
   return { resp: await parse(res), httpStatus: res.status };
 }
 
@@ -119,6 +165,85 @@ export async function issueTicket(id: string): Promise<TicketResponse> {
   });
   if (!res.ok) throw new Error("Could not issue a progress ticket");
   return (await res.json()) as TicketResponse;
+}
+
+// --- Auth API (cookies carry the session; credentials: same-origin default) ---
+
+async function authParse(res: Response): Promise<unknown> {
+  const body = (await res.json()) as { error?: string };
+  if (!res.ok) {
+    throw new Error(body.error ?? `Request failed with status ${res.status}`);
+  }
+  return body;
+}
+
+export async function fetchMe(): Promise<MeResponse> {
+  const res = await fetch(`${API_BASE}/auth/me`);
+  return (await authParse(res)) as MeResponse;
+}
+
+export async function register(email: string, password: string): Promise<{ user: AuthUser }> {
+  const res = await fetch(`${API_BASE}/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  return (await authParse(res)) as { user: AuthUser };
+}
+
+export async function login(email: string, password: string): Promise<LoginResponse> {
+  const res = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  return (await authParse(res)) as LoginResponse;
+}
+
+export async function completeTOTPLogin(pendingToken: string, code: string): Promise<{ status: string }> {
+  const res = await fetch(`${API_BASE}/auth/totp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pending_token: pendingToken, code }),
+  });
+  return (await authParse(res)) as { status: string };
+}
+
+export async function logout(): Promise<void> {
+  const res = await fetch(`${API_BASE}/auth/logout`, { method: "POST" });
+  await authParse(res);
+}
+
+export async function totpSetup(): Promise<TOTPSetupResponse> {
+  const res = await fetch(`${API_BASE}/auth/totp/setup`, { method: "POST" });
+  return (await authParse(res)) as TOTPSetupResponse;
+}
+
+export async function totpEnable(code: string): Promise<TOTPEnableResponse> {
+  const res = await fetch(`${API_BASE}/auth/totp/enable`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+  return (await authParse(res)) as TOTPEnableResponse;
+}
+
+export async function totpDisable(verification: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/auth/totp/disable`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ verification }),
+  });
+  await authParse(res);
+}
+
+export async function changePassword(oldPassword: string, newPassword: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/auth/password`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+  });
+  await authParse(res);
 }
 
 /** Formats an RFC 3339 timestamp to the minute in the user's locale with the
