@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
@@ -109,16 +109,30 @@ async function submitUrl(url = "https://example.com/article") {
   const input = screen.getByLabelText(content.formLabel);
   await user.clear(input);
   await user.type(input, url);
-  await user.click(screen.getByRole("button", { name: content.submitButton }));
+  // The sidebar nav button shares the submit button's label; scope to the form.
+  const form = screen.getByRole("form", { name: content.formLandmark });
+  await user.click(within(form).getByRole("button", { name: content.submitButton }));
   return user;
 }
+
+describe("Sidebar", () => {
+  it("shows the brand and a nav button that focuses the URL input", async () => {
+    render(<App />);
+    expect(screen.getByText(content.appTitle)).toBeInTheDocument();
+    const user = userEvent.setup();
+    const nav = screen.getByRole("navigation", { name: content.navLabel });
+    await user.click(within(nav).getByRole("button", { name: content.navAnalyze }));
+    expect(screen.getByLabelText(content.formLabel)).toHaveFocus();
+  });
+});
 
 describe("URL form", () => {
   it("rejects an invalid URL client-side without calling the backend", async () => {
     render(<App />);
     const user = userEvent.setup();
     await user.type(screen.getByLabelText(content.formLabel), "not-a-url");
-    await user.click(screen.getByRole("button", { name: content.submitButton }));
+    const form = screen.getByRole("form", { name: content.formLandmark });
+    await user.click(within(form).getByRole("button", { name: content.submitButton }));
     expect(await screen.findByRole("alert")).toHaveTextContent(content.invalidUrl);
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -167,7 +181,7 @@ describe("cached success", () => {
     mockFetchOnce(successResponse());
     render(<App />);
     await submitUrl();
-    expect(await screen.findByText(content.keyFindingsTitle)).toBeInTheDocument();
+    expect(await screen.findByText(content.rationaleTitle)).toBeInTheDocument();
     expect(
       screen.getByText(
         "The article's claims are largely supported by the cited evidence, though the framing is loaded.",
@@ -183,7 +197,7 @@ describe("cached success", () => {
     const user = userEvent.setup();
     await submitUrl();
 
-    await screen.findByText(content.keyFindingsTitle);
+    await screen.findByText(content.rationaleTitle);
     // The FULL text is present (never cut off with an ellipsis).
     expect(screen.getByText(longRationale)).toBeInTheDocument();
 
@@ -202,7 +216,7 @@ describe("cached success", () => {
     mockFetchOnce(successResponse({ rationale: "Short and complete rationale." }));
     render(<App />);
     await submitUrl();
-    await screen.findByText(content.keyFindingsTitle);
+    await screen.findByText(content.rationaleTitle);
     expect(
       screen.queryByRole("button", { name: new RegExp(content.rationaleShowMore) }),
     ).not.toBeInTheDocument();
@@ -214,7 +228,7 @@ describe("cached success", () => {
     render(<App />);
     await submitUrl();
     await screen.findByText(content.disclaimer);
-    expect(screen.queryByText(content.keyFindingsTitle)).not.toBeInTheDocument();
+    expect(screen.queryByText(content.rationaleTitle)).not.toBeInTheDocument();
   });
 
   it("shows the grounded publisher description with its evidence source", async () => {
@@ -468,7 +482,7 @@ describe("live progress stepper", () => {
     expect(screen.queryByText("Searching for evidence")).not.toBeInTheDocument();
   });
 
-  it("shows live source count and host while analyzing sources", async () => {
+  it("shows only the domain being analysed while analyzing sources", async () => {
     const { ws, container } = await submitAndConnect();
     act(() => ws.emit(progressEvent(1, { phase: "validating" })));
     act(() =>
@@ -483,9 +497,11 @@ describe("live progress stepper", () => {
     );
     expect(await screen.findByText("Analyzing sources")).toBeInTheDocument();
     const detail = container.querySelector(".step.active .step-detail");
-    expect(detail?.textContent).toContain("3");
-    expect(detail?.textContent).toContain("100");
     expect(detail?.textContent).toContain("example.org");
+    // No progress counts or limits are shown next to the domain.
+    expect(detail?.textContent).not.toContain("3");
+    expect(detail?.textContent).not.toContain("100");
+    expect(detail?.textContent).not.toContain("sources");
   });
 
   it("hides the whole stepper and shows the final assessment on completion", async () => {

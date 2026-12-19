@@ -11,6 +11,7 @@ package tests
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -772,6 +773,72 @@ func TestIntegration_EventsSequenced(t *testing.T) {
 		if e.Sequence <= 2 {
 			t.Fatal("snapshot must only return events after the given sequence")
 		}
+	}
+}
+
+func TestIntegration_SourceProgressAnnouncesCurrentDomain(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/progress"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	for i := 0; i < 3; i++ {
+		body := fmt.Sprintf(`<html><head><title>Ev%d</title></head><body><article>%s</article></body></html>`,
+			i, strings.Repeat(fmt.Sprintf("Unique evidence number %d with verified facts. ", i), 12))
+		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", body)
+	}
+	h.search.Count = 3
+
+	resp, _ := h.submit(ctx, url)
+	done := h.runNextJob(ctx)
+	if done.Status != "succeeded" {
+		t.Fatalf("status = %q", done.Status)
+	}
+
+	events, err := storage.GetEventsAfter(ctx, h.db, resp.AnalysisID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type sourceEvent struct {
+		completed int
+		host      string
+	}
+	var sourceEvents []sourceEvent
+	for _, e := range events {
+		var p struct {
+			Phase            string `json:"phase"`
+			CompletedSources *int   `json:"completed_sources"`
+			CurrentSource    *struct {
+				Host string `json:"host"`
+			} `json:"current_source"`
+		}
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			t.Fatalf("event %d payload: %v", e.Sequence, err)
+		}
+		if p.Phase != "analyzing_sources" || p.CurrentSource == nil {
+			continue
+		}
+		completed := -1
+		if p.CompletedSources != nil {
+			completed = *p.CompletedSources
+		}
+		sourceEvents = append(sourceEvents, sourceEvent{completed: completed, host: p.CurrentSource.Host})
+	}
+	if len(sourceEvents) == 0 {
+		t.Fatal("expected analyzing_sources events carrying current_source")
+	}
+	// The domain must be announced BEFORE the first fetch completes: the first
+	// event carrying a current_source reports zero completed sources.
+	if sourceEvents[0].completed != 0 {
+		t.Fatalf("first current_source event completed_sources = %d, want 0 (domain announced before fetching)", sourceEvents[0].completed)
+	}
+	// Each source under analysis is announced by its own domain, so the UI can
+	// show the domain currently being analysed rather than a stale one.
+	hosts := map[string]bool{}
+	for _, se := range sourceEvents {
+		hosts[se.host] = true
+	}
+	if len(hosts) < 2 {
+		t.Fatalf("distinct announced hosts = %d, want at least 2 (per-source announcement)", len(hosts))
 	}
 }
 

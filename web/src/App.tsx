@@ -179,10 +179,14 @@ export default function App() {
         <div className="brand">{content.appTitle}</div>
         <p className="tagline">{content.appTagline}</p>
         <nav className="nav" aria-label={content.navLabel}>
-          <span aria-current="page">
+          <button
+            type="button"
+            aria-current="page"
+            onClick={() => document.getElementById("url-input")?.focus()}
+          >
             <Icon name="analyze" />
             {content.navAnalyze}
-          </span>
+          </button>
         </nav>
         <p className="sidebar__foot">{content.sidebarFoot}</p>
       </aside>

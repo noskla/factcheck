@@ -318,6 +318,14 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		if i >= MaxSourcesPerAnalysis {
 			break // hard stop: source 101 is never fetched
 		}
+		// Announce the domain being fetched now, before the fetch starts, so
+		// the UI shows the source currently under analysis rather than the
+		// previously completed one.
+		emit("analyzing_sources", map[string]any{
+			"completed_sources": i,
+			"source_limit":      MaxSourcesPerAnalysis,
+			"current_source":    map[string]any{"host": hostOf(sel.URL)},
+		})
 		// The submitted article was already fetched and classified above;
 		// reuse that document instead of fetching it a second time.
 		if sel.Hash == canon.Hash {

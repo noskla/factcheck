@@ -2,13 +2,16 @@
 
 export const content = {
   // Brand / sidebar (Nexora design).
-  appTitle: "factcheck",
+  appTitle: "Nexora",
   appTagline: "FACT CHECKS. REAL CONTEXT.",
   sidebarFoot: "Better information for a clearer world.",
   navLabel: "Main",
   navAnalyze: "Analyze article",
 
   formLabel: "Paste article URL",
+  /** Accessible name of the form landmark; distinct from the input's visible
+   * label so the two are unambiguous for assistive technology. */
+  formLandmark: "Article analysis form",
   formPlaceholder: "https://example.com/article",
   submitButton: "Analyze article",
   submittingButton: "Submitting…",
@@ -34,7 +37,7 @@ export const content = {
 
   // Section labels (Nexora design).
   analysisResultLabel: "Analysis result",
-  keyFindingsTitle: "Key findings",
+  rationaleTitle: "Why this assessment",
   politicalToneTitle: "Political tone",
   scoresTitle: "Scores",
   sourcesTitle: "Sources",

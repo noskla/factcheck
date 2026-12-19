@@ -96,7 +96,7 @@ export function UrlForm({ onSubmit, busy }: { onSubmit: (url: string) => void; b
   };
 
   return (
-    <form onSubmit={handleSubmit} className="url-form" noValidate>
+    <form onSubmit={handleSubmit} className="url-form" noValidate aria-label={content.formLandmark}>
       <label htmlFor="url-input">{content.formLabel}</label>
       <div className="url-form-row">
         <input
@@ -133,8 +133,6 @@ export function ProgressView({ state }: { state: State }) {
   const currentPhase = state.progress?.phase ?? "validating";
   const foundIndex = content.progressSteps.findIndex((s) => s.key === currentPhase);
   const currentIndex = foundIndex === -1 ? content.progressSteps.length - 1 : foundIndex;
-  const completed = state.progress?.completed_sources;
-  const limit = state.progress?.source_limit ?? state.result?.source_limit;
   const host = state.progress?.current_source?.host;
   const visible = content.progressSteps.slice(0, currentIndex + 1);
 
@@ -150,13 +148,8 @@ export function ProgressView({ state }: { state: State }) {
                 {done ? "✓" : <span className="spinner" />}
               </span>
               <span className="step-label">{step.label}</span>
-              {active && step.key === "analyzing_sources" && typeof completed === "number" && (
-                <span className="step-detail">
-                  {" "}
-                  — {completed}
-                  {typeof limit === "number" ? ` / ${limit}` : ""} sources
-                  {host ? ` (${host})` : ""}
-                </span>
+              {active && step.key === "analyzing_sources" && host && (
+                <span className="step-detail"> — {host}</span>
               )}
               <span className="sr-only">
                 {done ? ` (${content.progressStepDone})` : ` (${content.progressStepActive})`}
@@ -290,17 +283,17 @@ function ToneScale({
   );
 }
 
-/* ---------- Key findings (renders the AI rationale) ---------- */
+/* ---------- Why this assessment (renders the AI rationale) ---------- */
 
 const RATIONALE_COLLAPSE_CHARS = 200;
 
-function KeyFindings({ text }: { text: string }) {
+function RationaleSection({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false);
   const isLong = text.length > RATIONALE_COLLAPSE_CHARS;
   const clamped = isLong && !expanded;
   return (
-    <section className="section" aria-label={content.keyFindingsTitle}>
-      <h2 className="label">{content.keyFindingsTitle}</h2>
+    <section className="section" aria-label={content.rationaleTitle}>
+      <h2 className="label">{content.rationaleTitle}</h2>
       <div className="findings">
         <div className="finding finding--info">
           <Icon name="info" />
@@ -444,7 +437,7 @@ export function ResultView({
           </div>
         </section>
 
-        {result.rationale && <KeyFindings text={result.rationale} />}
+        {result.rationale && <RationaleSection text={result.rationale} />}
         <SourcesList sources={result.sources ?? []} />
 
         <p className="disclaimer">{content.disclaimer}</p>
