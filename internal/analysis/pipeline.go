@@ -151,6 +151,14 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 	host := canon.URL.Hostname()
 	registrable := articles.RegistrableDomain(host)
 
+	// Idempotent re-runs: a crash/lease recovery re-runs this same analysis
+	// row. Clear any sources a previous attempt inserted so evidence is not
+	// duplicated. Rescans use a new analysis row, so this is a same-ID no-op
+	// for first-time runs and rescans alike.
+	if err := storage.DeleteSourcesForAnalysis(ctx, p.DB, a.ID); err != nil {
+		return fail(&infraError{err})
+	}
+
 	// Domain record (permanent) and registrable-level blacklist enforcement.
 	domain, err := storage.GetOrCreateDomain(ctx, p.DB, host, registrable)
 	if err != nil {
@@ -291,6 +299,9 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		}
 	}
 	fetched := make([]fetchedSource, 0, len(selected))
+	// Seed with the submitted article's text so mirrors of the article itself
+	// (same body at a different URL) are not counted as independent evidence.
+	seenText := map[string]bool{textFingerprint(classification.Text): true}
 	for i, sel := range selected {
 		if i >= MaxSourcesPerAnalysis {
 			break // hard stop: source 101 is never fetched
@@ -323,6 +334,15 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 			})
 			continue
 		}
+		// Content dedup: the same article body served at a different URL is not
+		// independent evidence. Skip it so it is neither persisted nor sent to
+		// the model (which would otherwise read it as corroboration).
+		fp := textFingerprint(sclass.Text)
+		if seenText[fp] {
+			logger.Info("skipping duplicate-content source", "url", sel.URL, "position", sel.Position)
+			continue
+		}
+		seenText[fp] = true
 		now := clock.Now()
 		addSource(&storage.AnalysisSource{
 			AnalysisID: a.ID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
@@ -463,6 +483,15 @@ func (p *Pipeline) isDenied(ctx context.Context, domain *storage.Domain, registr
 }
 
 func analysisSourceSearchLimit() int { return MaxSourcesPerAnalysis + 20 }
+
+// textFingerprint returns a stable hash of normalized article text. It is used
+// to detect the same article served at different URLs (e.g. BBC /1/hi/ vs
+// /2/hi/ paths, or mirrors): identical body text yields an identical
+// fingerprint even when the canonical URL hashes differ.
+func textFingerprint(text string) string {
+	norm := strings.ToLower(strings.Join(strings.Fields(text), " "))
+	return articles.HashString(norm)
+}
 
 // minEvidenceSources is the number of independent relevant sources we aim to
 // keep after filtering before relaxing the relevance requirement.

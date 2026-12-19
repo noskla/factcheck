@@ -663,9 +663,12 @@ func TestIntegration_SourceCapEnforcedInPipeline(t *testing.T) {
 	url := "https://news.example.com/article/cap"
 	h.fetcher.setDoc(url, 200, "text/html", articleBody)
 	// Program 150 evidence sources; only 99 fetches allowed (article is source 1).
+	// Each source needs distinct body text so content-dedup does not collapse them.
 	h.search.Count = 150
 	for i := 0; i < 150; i++ {
-		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
+		body := fmt.Sprintf(`<html><head><title>Evidence %d</title></head><body><article>%s</article></body></html>`,
+			i, strings.Repeat(fmt.Sprintf("Unique evidence report number %d with verified facts. ", i), 12))
+		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", body)
 	}
 
 	resp, _ := h.submit(ctx, url)
@@ -681,6 +684,11 @@ func TestIntegration_SourceCapEnforcedInPipeline(t *testing.T) {
 	}
 	if len(sources) > analysis.MaxSourcesPerAnalysis {
 		t.Fatalf("stored sources = %d, exceeds cap %d", len(sources), analysis.MaxSourcesPerAnalysis)
+	}
+	// With 150 distinct sources available the cap must actually be reached,
+	// proving the limit (not content-dedup) is what bounds the count.
+	if len(sources) != analysis.MaxSourcesPerAnalysis {
+		t.Fatalf("stored sources = %d, want exactly the cap %d", len(sources), analysis.MaxSourcesPerAnalysis)
 	}
 	// Source 101 (evidence-99, since article is position 0) must never be fetched.
 	if c := h.fetcher.callCount("https://evidence-99.example.org/article/99"); c != 0 {
@@ -764,5 +772,108 @@ func TestIntegration_EventsSequenced(t *testing.T) {
 		if e.Sequence <= 2 {
 			t.Fatal("snapshot must only return events after the given sequence")
 		}
+	}
+}
+
+func TestIntegration_RerunDoesNotDuplicateSources(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/rerun"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	for i := 0; i < 3; i++ {
+		body := fmt.Sprintf(`<html><head><title>Ev%d</title></head><body><article>%s</article></body></html>`,
+			i, strings.Repeat(fmt.Sprintf("Unique evidence number %d with verified facts. ", i), 12))
+		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", body)
+	}
+	h.search.Count = 3
+
+	h.submit(ctx, url)
+	first := h.runNextJob(ctx)
+	if first.Status != "succeeded" {
+		t.Fatalf("first run status = %q", first.Status)
+	}
+	load := func() []storage.AnalysisSource {
+		s, err := storage.GetSourcesByAnalysis(ctx, h.db, first.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	src1 := load()
+	if len(src1) == 0 {
+		t.Fatal("expected sources after first run")
+	}
+
+	// Simulate crash/lease recovery: requeue the same analysis row and re-run.
+	if _, err := h.db.ExecContext(ctx,
+		`UPDATE analyses SET status='queued', locked_at=NULL, lock_expires_at=NULL, available_at=$2 WHERE id=$1`,
+		first.ID, h.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	second := h.runNextJob(ctx)
+	if second.ID != first.ID {
+		t.Fatal("re-run must reuse the same analysis row")
+	}
+	src2 := load()
+
+	if len(src2) != len(src1) {
+		t.Fatalf("sources after re-run = %d, want %d (re-run duplicated evidence)", len(src2), len(src1))
+	}
+	seen := map[string]int{}
+	for _, s := range src2 {
+		seen[s.CanonicalURLHash]++
+	}
+	for hash, n := range seen {
+		if n > 1 {
+			t.Fatalf("canonical hash %s appears %d times after re-run", hash, n)
+		}
+	}
+}
+
+func TestIntegration_ContentDedupSkipsMirrors(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/dedup"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	// evidence-0 mirrors the submitted article (identical body) at another URL.
+	h.fetcher.setDoc("https://evidence-0.example.org/article/0", 200, "text/html", articleBody)
+	// evidence-1 and evidence-2 serve identical body text at different URLs.
+	dupBody := `<html><head><title>Alpha</title></head><body><article>` +
+		strings.Repeat("Distinct alpha reporting with verified facts and context. ", 12) +
+		`</article></body></html>`
+	h.fetcher.setDoc("https://evidence-1.example.org/article/1", 200, "text/html", dupBody)
+	h.fetcher.setDoc("https://evidence-2.example.org/article/2", 200, "text/html", dupBody)
+	// evidence-3 is genuinely distinct.
+	h.fetcher.setDoc("https://evidence-3.example.org/article/3", 200, "text/html",
+		`<html><head><title>Beta</title></head><body><article>`+
+			strings.Repeat("Distinct beta reporting with verified facts and context. ", 12)+
+			`</article></body></html>`)
+	h.search.Count = 4
+
+	h.submit(ctx, url)
+	done := h.runNextJob(ctx)
+	if done.Status != "succeeded" {
+		t.Fatalf("status = %q", done.Status)
+	}
+	sources, err := storage.GetSourcesByAnalysis(ctx, h.db, done.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No two fetched sources may share a content hash: mirrors of the article
+	// and duplicate-body sources must be dropped, not counted as corroboration.
+	seen := map[string]string{}
+	for _, s := range sources {
+		if s.FetchStatus != "fetched" || s.ContentHash == nil {
+			continue
+		}
+		if prev, ok := seen[*s.ContentHash]; ok {
+			t.Fatalf("duplicate content hash at %q and %q", prev, s.CanonicalURL)
+		}
+		seen[*s.ContentHash] = s.CanonicalURL
+	}
+	// article + evidence-1 + evidence-3 are distinct; evidence-0 (mirror) and
+	// evidence-2 (duplicate of evidence-1) are dropped.
+	if len(seen) != 3 {
+		t.Fatalf("distinct fetched sources = %d, want 3 (article + 2 unique)", len(seen))
 	}
 }

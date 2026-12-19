@@ -368,12 +368,25 @@ func SupersedeRejection(ctx context.Context, db *sql.DB, id string, at time.Time
 // AddSource stores one evidence source row.
 func AddSource(ctx context.Context, db *sql.DB, s *AnalysisSource) error {
 	s.ID = uuid.NewString()
+	// Idempotent on re-run: a re-run of the same analysis (crash/lease
+	// recovery) may re-insert the same canonical URL; the unique index on
+	// (analysis_id, canonical_url_hash) makes the second insert a no-op.
 	_, err := db.ExecContext(ctx, `
 		INSERT INTO analysis_sources (id, analysis_id, source_domain_id, article_id, canonical_url,
 			canonical_url_hash, position, fetch_status, content_hash, retrieved_at, used_in_decision, evidence_role, excerpt)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		ON CONFLICT (analysis_id, canonical_url_hash) DO NOTHING`,
 		s.ID, s.AnalysisID, s.SourceDomainID, s.ArticleID, s.CanonicalURL, s.CanonicalURLHash,
 		s.Position, s.FetchStatus, s.ContentHash, s.RetrievedAt, s.UsedInDecision, s.EvidenceRole, s.Excerpt)
+	return err
+}
+
+// DeleteSourcesForAnalysis removes all evidence sources for an analysis so a
+// re-run (crash/lease recovery) starts from a clean slate instead of
+// duplicating rows. Rescans create a new analysis row, so this only ever
+// affects same-ID re-runs.
+func DeleteSourcesForAnalysis(ctx context.Context, db *sql.DB, analysisID string) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM analysis_sources WHERE analysis_id = $1`, analysisID)
 	return err
 }
 
