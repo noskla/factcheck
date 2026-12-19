@@ -51,6 +51,11 @@ type Pipeline struct {
 	Logger     *slog.Logger
 	// MaxLLMAttempts bounds retries for transient API/formatting failures.
 	MaxLLMAttempts int
+	// AllowUnknownReputation is a DEVELOPMENT-ONLY escape hatch for when no
+	// reputation provider (urlscan.io) is configured. When true, an unknown
+	// verdict proceeds with a prominent warning log instead of failing
+	// closed. Production must leave this false (the PLAN.md default).
+	AllowUnknownReputation bool
 }
 
 // EventSink receives progress events for WebSocket broadcast and persistence.
@@ -181,12 +186,20 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		emit("blocked", map[string]any{"reason": "reputation_unsafe"})
 		return nil
 	case reputation.VerdictUnknown:
-		// Fail closed for automatic fetching when reputation is unknown.
-		if uerr := storage.SetAnalysisBlocked(ctx, p.DB, a.ID, "reputation_unknown"); uerr != nil {
-			return uerr
+		if !p.AllowUnknownReputation {
+			// Fail closed for automatic fetching when reputation is unknown.
+			if uerr := storage.SetAnalysisBlocked(ctx, p.DB, a.ID, "reputation_unknown"); uerr != nil {
+				return uerr
+			}
+			emit("blocked", map[string]any{"reason": "reputation_unknown"})
+			return nil
 		}
-		emit("blocked", map[string]any{"reason": "reputation_unknown"})
-		return nil
+		// DEVELOPMENT ONLY: no reputation provider configured. Proceed with a
+		// prominent warning on every fetch, per the explicit dev fail-open
+		// decision. Never enable this in production.
+		logger.Warn("SECURITY WARNING: dev fail-open — fetching with UNKNOWN domain reputation (no urlscan.io configured); do not use in production",
+			"host", host, "analysis_id", a.ID)
+		emit("checking_reputation", map[string]any{"host": host, "warning": "reputation_unknown_dev_fail_open"})
 	}
 
 	// Consent state: denied domains never proceed.
@@ -245,8 +258,10 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 	}
 
 	// Gather evidence: search, deduplicate, cap at MaxSourcesPerAnalysis.
+	// The query is a bounded excerpt, not the full article text.
 	emit("searching", map[string]any{})
-	candidates, err := p.Search.Search(ctx, classification.Text, analysisSourceSearchLimit())
+	query := truncate(classification.Text, 400)
+	candidates, err := p.Search.Search(ctx, query, analysisSourceSearchLimit())
 	if err != nil {
 		return fail(&infraError{fmt.Errorf("search: %w", err)})
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"factcheck/internal/analysis"
+	"factcheck/internal/config"
 	"factcheck/internal/fetcher"
 	"factcheck/internal/llm"
 	"factcheck/internal/queue"
@@ -26,6 +27,13 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Load .env when present (existing environment wins). Secrets are never
+	// logged.
+	if err := config.LoadEnvFile(getenv("ENV_FILE", ".env")); err != nil {
+		logger.Error("load env file", "error", err)
+		os.Exit(1)
+	}
 
 	databaseURL := getenv("DATABASE_URL", "postgres://factcheck:factcheck@localhost:5432/factcheck?sslmode=disable")
 	migrationsDir := getenv("MIGRATIONS_DIR", "migrations")
@@ -50,14 +58,15 @@ func main() {
 		logger.Info("recovered stale jobs", "count", n)
 	}
 
-	// Provider wiring. The vertical slice defaults to deterministic fakes so
-	// the stack runs end to end without external credentials; set
-	// PROVIDERS=real to switch adapters (not implemented in this slice).
+	// Provider wiring. PROVIDERS=fake (default) uses deterministic local
+	// fakes; PROVIDERS=real constructs production adapters from environment
+	// credentials.
 	useFakes := getenv("PROVIDERS", "fake") != "real"
 	var repProvider reputation.LookupProvider
 	var pubProvider reputation.PublisherProvider
 	var searchProvider search.Provider
 	var llmProvider llm.Provider
+	allowUnknownReputation := false
 	if useFakes {
 		repProvider = &reputation.FakeLookup{}
 		pubProvider = &reputation.FakePublisher{}
@@ -65,8 +74,35 @@ func main() {
 		llmProvider = &llm.FakeProvider{Mode: "ok"}
 		logger.Info("using fake providers (local development)")
 	} else {
-		logger.Error("real providers not configured in this build")
-		os.Exit(1)
+		var err error
+		llmProvider, err = llm.NewMistralProvider(os.Getenv("MISTRAL_API_KEY"), os.Getenv("MISTRAL_MODEL"))
+		if err != nil {
+			logger.Error("mistral provider", "error", err)
+			os.Exit(1)
+		}
+		searchProvider, err = search.NewStaanProvider(os.Getenv("STAAN_AI_API_KEY"), os.Getenv("STAAN_MARKET"))
+		if err != nil {
+			logger.Error("staan provider", "error", err)
+			os.Exit(1)
+		}
+		if key := os.Getenv("URLSCAN_IO_API_KEY"); key != "" {
+			repProvider, err = reputation.NewUrlscanProvider(key)
+			if err != nil {
+				logger.Error("urlscan provider", "error", err)
+				os.Exit(1)
+			}
+			logger.Info("using urlscan.io reputation lookups")
+		} else {
+			// DEVELOPMENT ONLY fail-open, per explicit decision: no
+			// reputation provider is configured, so unknown verdicts proceed
+			// with a warning on every fetch. Never deploy this way.
+			repProvider = reputation.DevFailOpenLookup{}
+			allowUnknownReputation = true
+			logger.Warn("SECURITY WARNING: URLSCAN_IO_API_KEY is not set; dev fail-open reputation is ENABLED. Do not use in production.")
+		}
+		// No publisher-reputation provider configured: display unknown.
+		pubProvider = reputation.UnknownPublisher{}
+		logger.Info("using real providers (Mistral + Staan.AI)")
 	}
 
 	// SSRF-safe fetcher with the system resolver. The domain blacklist is
@@ -82,15 +118,16 @@ func main() {
 
 	hub := ws.NewHub(db)
 	pipeline := &analysis.Pipeline{
-		DB:             db,
-		Fetcher:        fetcherInstance,
-		Reputation:     repProvider,
-		Publisher:      pubProvider,
-		Search:         searchProvider,
-		LLM:            llmProvider,
-		Clock:          analysis.NewRealClock(),
-		Logger:         logger,
-		MaxLLMAttempts: 3,
+		DB:                     db,
+		Fetcher:                fetcherInstance,
+		Reputation:             repProvider,
+		Publisher:              pubProvider,
+		Search:                 searchProvider,
+		LLM:                    llmProvider,
+		Clock:                  analysis.NewRealClock(),
+		Logger:                 logger,
+		MaxLLMAttempts:         3,
+		AllowUnknownReputation: allowUnknownReputation,
 	}
 
 	logger.Info("worker started", "poll_interval", pollInterval)

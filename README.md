@@ -43,6 +43,27 @@ The worker defaults to `PROVIDERS=fake`: deterministic local providers, no API
 keys needed. The SSRF-safe fetcher is real — submitted URLs are actually
 fetched after passing public-IP, scheme, and blocklist checks.
 
+### Real providers
+
+Copy `.env.example` to `.env` and fill in keys, then run with
+`PROVIDERS=real`. Both commands load `.env` automatically (existing
+environment variables take precedence, so `PROVIDERS=real go run ./cmd/worker`
+overrides the file without editing it).
+
+- **Mistral** (`MISTRAL_API_KEY`, optional `MISTRAL_MODEL`): Chat Completions
+  with a strict `json_schema` response format. The Go backend still validates
+  every field before persistence; malformed output is retried (bounded) and
+  never shown as success. Both string and array-chunk content forms are
+  handled.
+- **Staan.AI** (`STAAN_AI_API_KEY`, optional `STAAN_MARKET`): web search;
+  every candidate still passes the same per-source SSRF/consent checks.
+- **urlscan.io** (`URLSCAN_IO_API_KEY`): lookup-only reputation gate (never
+  submits targets). When the key is absent in real mode, the worker enables a
+  **development-only fail-open** policy that logs a prominent warning on every
+  fetch — never deploy without a reputation provider.
+- **Publisher reputation**: no provider configured yet, so it displays
+  `unknown` rather than an invented label.
+
 ## Verification
 
 ```bash

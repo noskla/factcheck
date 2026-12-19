@@ -18,6 +18,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"factcheck/internal/analysis"
+	"factcheck/internal/config"
 	"factcheck/internal/storage"
 	ws "factcheck/internal/websocket"
 )
@@ -36,6 +37,11 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if err := config.LoadEnvFile(getenv("ENV_FILE", ".env")); err != nil {
+		logger.Error("load env file", "error", err)
+		os.Exit(1)
+	}
 
 	databaseURL := getenv("DATABASE_URL", "postgres://factcheck:factcheck@localhost:5432/factcheck?sslmode=disable")
 	migrationsDir := getenv("MIGRATIONS_DIR", "migrations")

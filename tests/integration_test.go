@@ -636,6 +636,29 @@ func TestIntegration_ReputationUnknownFailsClosed(t *testing.T) {
 	_ = resp
 }
 
+func TestIntegration_DevFailOpenReputationProceedsWithWarning(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://unknown-host.example.com/a"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	for i := 0; i < 3; i++ {
+		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
+	}
+	h.reputation.ForceVerdict = reputation.VerdictUnknown
+	// Development-only escape hatch, explicitly enabled for this test.
+	h.pipeline.AllowUnknownReputation = true
+
+	resp, _ := h.submit(ctx, url)
+	done := h.runNextJob(ctx)
+	if done.Status != "succeeded" {
+		t.Fatalf("dev fail-open must proceed on unknown reputation: status=%q", done.Status)
+	}
+	if h.fetcher.totalCalls() == 0 {
+		t.Fatal("dev fail-open should have fetched the target")
+	}
+	_ = resp
+}
+
 func TestIntegration_SourceCapEnforcedInPipeline(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
