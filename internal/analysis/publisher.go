@@ -41,7 +41,7 @@ type ResearchPublisher struct {
 func NewResearchPublisher(s search.Provider, f PageFetcher, l llm.Provider) *ResearchPublisher {
 	return &ResearchPublisher{
 		Search: s, Fetch: f, LLM: l,
-		MaxEvidenceBytes: 40000,
+		MaxEvidenceBytes: 60000,
 		MaxSources:       3,
 	}
 }
@@ -60,7 +60,7 @@ func (r *ResearchPublisher) LookupPublisher(ctx context.Context, registrableDoma
 	}
 	maxBytes := r.MaxEvidenceBytes
 	if maxBytes <= 0 {
-		maxBytes = 40000
+		maxBytes = 60000
 	}
 
 	// 1. Find evidence about the publisher from two angles: encyclopedic and
@@ -232,11 +232,27 @@ var investigativeKeywords = []string{
 	"state-owned", "state owned", "public broadcaster",
 }
 
+// hitWindow is one merged cluster of keyword hits with its hit count as
+// score. Dense clusters mark the most investigative passages of a page.
+type hitWindow struct {
+	start int
+	end   int
+	score int
+}
+
+// maxWindowBytes caps a merged window so a single dense cluster cannot
+// consume the whole excerpt budget.
+const maxWindowBytes = 2000
+
 // investigativeExcerpt returns text unchanged when it fits maxBytes.
-// Otherwise it keeps the lead (first third of the budget) plus windows
-// around investigative keyword hits deeper in the text, so ownership and
-// controversy sections are not lost to lead-only truncation. Windows are
-// separated by a "[...]" marker so the model knows the text is excerpted.
+// Otherwise it keeps the lead (first third of the budget) plus the most
+// investigative passages of the remaining text: keyword hits are merged into
+// windows scored by hit density, and the highest-scoring windows win the
+// budget regardless of where they appear in the page — so ownership and
+// controversy sections deep in an article are not lost to lead-only
+// truncation or to earlier, less relevant keyword hits. Selected windows are
+// emitted in document order, separated by a "[...]" marker so the model knows
+// the text is excerpted.
 func investigativeExcerpt(text string, maxBytes int) string {
 	text = sanitizeText(strings.TrimSpace(text))
 	if maxBytes <= 0 || len(text) <= maxBytes {
@@ -247,24 +263,44 @@ func investigativeExcerpt(text string, maxBytes int) string {
 	budget := maxBytes - len(lead)
 	lower := strings.ToLower(rest)
 
-	const marker = "\n[...]\n"
-	const halfWindow = 400
-	var b strings.Builder
-	b.WriteString(lead)
-	used := 0
-	for pos := 0; pos < len(rest) && budget-used > len(marker); {
+	// Collect every keyword hit in the rest of the text.
+	var hits []int
+	for pos := 0; pos < len(rest); {
 		idx := nextInvestigativeHit(lower, pos)
 		if idx < 0 {
 			break
 		}
-		start := idx - halfWindow
-		if start < 0 {
-			start = 0
+		hits = append(hits, idx)
+		pos = idx + 1
+	}
+
+	// Merge hits into scored windows, best first.
+	windows := mergeHitWindows(hits, len(rest))
+	sort.SliceStable(windows, func(i, j int) bool {
+		if windows[i].score != windows[j].score {
+			return windows[i].score > windows[j].score
 		}
-		end := idx + halfWindow
-		if end > len(rest) {
-			end = len(rest)
+		return windows[i].start < windows[j].start
+	})
+
+	// Select the best windows that fully fit the remaining budget.
+	const marker = "\n[...]\n"
+	var selected []hitWindow
+	used := 0
+	for _, w := range windows {
+		if used+len(marker)+(w.end-w.start) > budget {
+			continue // a smaller window further down may still fit
 		}
+		selected = append(selected, w)
+		used += len(marker) + (w.end - w.start)
+	}
+	// Emit in document order so the model reads coherent passages.
+	sort.Slice(selected, func(i, j int) bool { return selected[i].start < selected[j].start })
+
+	var b strings.Builder
+	b.WriteString(lead)
+	for _, w := range selected {
+		start, end := w.start, w.end
 		// Align window boundaries to UTF-8 rune starts.
 		for start > 0 && start < len(rest) && !utf8.RuneStart(rest[start]) {
 			start--
@@ -272,19 +308,41 @@ func investigativeExcerpt(text string, maxBytes int) string {
 		for end > start && end < len(rest) && !utf8.RuneStart(rest[end]) {
 			end--
 		}
-		seg := rest[start:end]
-		if len(marker)+len(seg) > budget-used {
-			seg = cutBytes(seg, budget-used-len(marker))
-		}
-		if seg == "" {
-			break
-		}
 		b.WriteString(marker)
-		b.WriteString(seg)
-		used += len(marker) + len(seg)
-		pos = end
+		b.WriteString(rest[start:end])
 	}
 	return b.String()
+}
+
+// mergeHitWindows clusters sorted hit offsets into windows of
+// ±halfWindow bytes around each hit, merging overlapping windows and
+// counting the hits in each cluster as its score.
+func mergeHitWindows(hits []int, textLen int) []hitWindow {
+	const halfWindow = 400
+	var wins []hitWindow
+	for _, h := range hits {
+		start := h - halfWindow
+		if start < 0 {
+			start = 0
+		}
+		end := h + halfWindow
+		if end > textLen {
+			end = textLen
+		}
+		if len(wins) > 0 && start <= wins[len(wins)-1].end {
+			w := &wins[len(wins)-1]
+			if end > w.end {
+				w.end = end
+			}
+			if w.end-w.start > maxWindowBytes {
+				w.end = w.start + maxWindowBytes
+			}
+			w.score++
+			continue
+		}
+		wins = append(wins, hitWindow{start: start, end: end, score: 1})
+	}
+	return wins
 }
 
 // nextInvestigativeHit returns the offset of the earliest keyword hit at or

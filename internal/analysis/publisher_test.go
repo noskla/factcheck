@@ -165,6 +165,29 @@ func TestInvestigativeExcerptNoKeywordsFallsBackToLead(t *testing.T) {
 	}
 }
 
+func TestInvestigativeExcerptPrioritizesDensePassages(t *testing.T) {
+	// A sparse early keyword hit must not crowd out a dense investigative
+	// passage deeper in the text when the budget fits only one window.
+	filler := strings.Repeat("The network broadcasts daily programmes from its studios. ", 60)
+	early := " The owner made a statement. EARLY-TAIL-MARKER "
+	dense := " Alpac Capital CEO advises the government minister; the party funded it; the bias was criticized; the oligarch owns a stake in it. LATE-TAIL-MARKER "
+	text := filler + early + filler + dense + filler
+
+	got := investigativeExcerpt(text, 2400)
+	if !strings.Contains(got, "LATE-TAIL-MARKER") {
+		t.Fatal("dense late passage must win the budget")
+	}
+	if strings.Contains(got, "EARLY-TAIL-MARKER") {
+		t.Fatal("sparse early passage must not crowd out the dense one")
+	}
+	if len(got) > 2400 {
+		t.Fatalf("excerpt = %d bytes, exceeds budget 2400", len(got))
+	}
+	if !strings.HasPrefix(got, filler[:100]) {
+		t.Fatal("excerpt must keep the lead")
+	}
+}
+
 func TestResearchPublisherGroundedResult(t *testing.T) {
 	wikiURL := "https://en.wikipedia.org/wiki/United24"
 	rp := NewResearchPublisher(
