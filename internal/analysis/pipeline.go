@@ -69,6 +69,9 @@ type EventSink interface {
 type terminalError struct {
 	Reason  string
 	Message string
+	// Detail is a short, safe technical explanation of the concrete signal
+	// (never raw network errors or denied content).
+	Detail string
 }
 
 func (e *terminalError) Error() string { return e.Reason + ": " + e.Message }
@@ -111,7 +114,7 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		switch {
 		case errors.As(err, &te):
 			attemptedAt := TruncateMinute(clock.Now())
-			if uerr := p.persistRejection(ctx, a, attemptedAt, te.Reason, te.Message); uerr != nil {
+			if uerr := p.persistRejection(ctx, a, attemptedAt, te.Reason, te.Message, te.Detail); uerr != nil {
 				return &infraError{uerr}
 			}
 			emit("rejected", map[string]any{
@@ -148,7 +151,8 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 	}
 	canon, err := articles.ParseAndCanonicalize(rawURL)
 	if err != nil {
-		return fail(&terminalError{Reason: ReasonUnprocessable, Message: SafeMessage(ReasonUnprocessable)})
+		return fail(&terminalError{Reason: ReasonUnprocessable, Message: SafeMessage(ReasonUnprocessable),
+			Detail: "submitted URL could not be canonicalized"})
 	}
 	host := canon.URL.Hostname()
 	registrable := articles.RegistrableDomain(host)
@@ -241,6 +245,7 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		return fail(&terminalError{
 			Reason:  classification.Reason,
 			Message: SafeMessage(classification.Reason),
+			Detail:  classification.Detail,
 		})
 	}
 
@@ -452,18 +457,23 @@ func (p *Pipeline) retryUnavailable(ctx context.Context, url string, lastErr err
 		}
 		lastErr = err
 	}
-	return &terminalError{Reason: ReasonUnavailable, Message: SafeMessage(ReasonUnavailable)}
+	return &terminalError{Reason: ReasonUnavailable, Message: SafeMessage(ReasonUnavailable),
+		Detail: fmt.Sprintf("fetch failed after %d attempts", maxAttempts)}
 }
 
 // persistRejection stores the terminal rejection and its negative-cache record.
-func (p *Pipeline) persistRejection(ctx context.Context, a *storage.Analysis, attemptedAt time.Time, reason, message string) error {
+func (p *Pipeline) persistRejection(ctx context.Context, a *storage.Analysis, attemptedAt time.Time, reason, message, detail string) error {
 	tx, err := p.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := storage.SetAnalysisRejected(ctx, p.DB, a.ID, attemptedAt, reason, message); err != nil {
+	if err := storage.SetAnalysisRejected(ctx, p.DB, a.ID, attemptedAt, reason, message, detail); err != nil {
 		return err
+	}
+	var detailPtr *string
+	if detail != "" {
+		detailPtr = &detail
 	}
 	rej := &storage.URLRejection{
 		DomainID:         a.DomainID,
@@ -472,6 +482,7 @@ func (p *Pipeline) persistRejection(ctx context.Context, a *storage.Analysis, at
 		CanonicalURL:     a.CanonicalURL,
 		ReasonCode:       reason,
 		SafeMessage:      message,
+		Detail:           detailPtr,
 		AttemptedAt:      attemptedAt,
 	}
 	if err := storage.CreateRejection(ctx, p.DB, rej); err != nil {

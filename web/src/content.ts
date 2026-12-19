@@ -29,6 +29,7 @@ export const content = {
   rescanningLabel: "Rescan in progress…",
 
   rejectionTitle: "This article could not be analyzed",
+  technicalReasonLabel: "Technical reason",
   rejectionExplain:
     "A rejection means no reliable assessment was produced; it is not evidence of misinformation. Ordinary resubmission returns this stored rejection. You can request reanalysis once the waiting period has elapsed.",
 

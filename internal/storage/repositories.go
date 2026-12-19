@@ -199,7 +199,7 @@ func CreateAnalysis(ctx context.Context, db *sql.DB, a *Analysis) error {
 const analysisColumns = `id, domain_id, article_id, canonical_url_hash, canonical_url, status,
 	attempts, available_at, locked_at, lock_expires_at, error_code, scanned_at, attempted_at,
 	started_at, completed_at, category, misinformation_level, manipulation_level, bias_value,
-	bias_applicable, rejection_reason, rejection_message, rationale, content_hash, evidence_bundle_hash,
+	bias_applicable, rejection_reason, rejection_message, rejection_detail, rationale, content_hash, evidence_bundle_hash,
 	analyzer_version, rescan_of, title, created_at`
 
 func scanAnalysis(row *sql.Row) (*Analysis, error) {
@@ -208,7 +208,7 @@ func scanAnalysis(row *sql.Row) (*Analysis, error) {
 		&a.Status, &a.Attempts, &a.AvailableAt, &a.LockedAt, &a.LockExpiresAt, &a.ErrorCode,
 		&a.ScannedAt, &a.AttemptedAt, &a.StartedAt, &a.CompletedAt, &a.Category,
 		&a.MisinformationLevel, &a.ManipulationLevel, &a.BiasValue, &a.BiasApplicable,
-		&a.RejectionReason, &a.RejectionMessage, &a.Rationale, &a.ContentHash, &a.EvidenceBundleHash,
+		&a.RejectionReason, &a.RejectionMessage, &a.RejectionDetail, &a.Rationale, &a.ContentHash, &a.EvidenceBundleHash,
 		&a.AnalyzerVersion, &a.RescanOf, &a.Title, &a.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -326,12 +326,12 @@ func SetAnalysisSucceeded(ctx context.Context, db *sql.DB, id string, scannedAt 
 }
 
 // SetAnalysisRejected persists a terminal URL-specific rejection.
-func SetAnalysisRejected(ctx context.Context, db *sql.DB, id string, attemptedAt time.Time, reason, message string) error {
+func SetAnalysisRejected(ctx context.Context, db *sql.DB, id string, attemptedAt time.Time, reason, message, detail string) error {
 	_, err := db.ExecContext(ctx, `
 		UPDATE analyses SET status = 'rejected', attempted_at = $2, completed_at = now(),
-			rejection_reason = $3, rejection_message = $4,
+			rejection_reason = $3, rejection_message = $4, rejection_detail = $5,
 			locked_at = NULL, lock_expires_at = NULL
-		WHERE id = $1`, id, attemptedAt, reason, message)
+		WHERE id = $1`, id, attemptedAt, reason, message, detail)
 	return err
 }
 
@@ -360,10 +360,10 @@ func CreateRejection(ctx context.Context, db *sql.DB, r *URLRejection) error {
 	r.ID = uuid.NewString()
 	_, err := db.ExecContext(ctx, `
 		INSERT INTO url_rejections (id, domain_id, analysis_id, canonical_url_hash, canonical_url,
-			reason_code, safe_message, diagnostic_category, content_hash, attempted_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+			reason_code, safe_message, detail, diagnostic_category, content_hash, attempted_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
 		r.ID, r.DomainID, r.AnalysisID, r.CanonicalURLHash, r.CanonicalURL,
-		r.ReasonCode, r.SafeMessage, r.DiagnosticCategory, r.ContentHash, r.AttemptedAt)
+		r.ReasonCode, r.SafeMessage, r.Detail, r.DiagnosticCategory, r.ContentHash, r.AttemptedAt)
 	if err != nil {
 		return fmt.Errorf("create rejection: %w", err)
 	}
@@ -374,11 +374,11 @@ func CreateRejection(ctx context.Context, db *sql.DB, r *URLRejection) error {
 func GetActiveRejectionByHash(ctx context.Context, db *sql.DB, hash string) (*URLRejection, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT id, domain_id, analysis_id, canonical_url_hash, canonical_url, reason_code,
-			safe_message, diagnostic_category, content_hash, attempted_at, created_at, superseded_at
+			safe_message, detail, diagnostic_category, content_hash, attempted_at, created_at, superseded_at
 		FROM url_rejections WHERE canonical_url_hash = $1 AND superseded_at IS NULL`, hash)
 	var r URLRejection
 	err := row.Scan(&r.ID, &r.DomainID, &r.AnalysisID, &r.CanonicalURLHash, &r.CanonicalURL,
-		&r.ReasonCode, &r.SafeMessage, &r.DiagnosticCategory, &r.ContentHash,
+		&r.ReasonCode, &r.SafeMessage, &r.Detail, &r.DiagnosticCategory, &r.ContentHash,
 		&r.AttemptedAt, &r.CreatedAt, &r.SupersededAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

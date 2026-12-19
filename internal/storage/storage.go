@@ -145,6 +145,7 @@ type Analysis struct {
 	BiasApplicable      bool
 	RejectionReason     *string
 	RejectionMessage    *string
+	RejectionDetail     *string
 	Rationale           *string
 	ContentHash         *string
 	EvidenceBundleHash  *string
@@ -162,6 +163,7 @@ type URLRejection struct {
 	CanonicalURL       *string
 	ReasonCode         string
 	SafeMessage        string
+	Detail             *string
 	DiagnosticCategory *string
 	ContentHash        *string
 	AttemptedAt        time.Time

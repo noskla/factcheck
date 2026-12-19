@@ -468,6 +468,13 @@ export function RejectionPanel({
     <section className="panel" aria-label={content.rejectionTitle}>
       <h2>{content.rejectionTitle}</h2>
       {result.rejection_message && <p>{result.rejection_message}</p>}
+      {(result.rejection_reason || result.rejection_detail) && (
+        <div className="panel__tech">
+          <span className="panel__tech-label">{content.technicalReasonLabel}</span>
+          {result.rejection_reason && <code className="panel__tech-code">{result.rejection_reason}</code>}
+          {result.rejection_detail && <code className="panel__tech-detail">{result.rejection_detail}</code>}
+        </div>
+      )}
       {result.attempted_at && <Timestamp iso={result.attempted_at} label={content.attemptedAtLabel} />}
       <p>{content.rejectionExplain}</p>
       {cooldown && <RescanButton cooldown={cooldown} onRescan={onRescan} />}

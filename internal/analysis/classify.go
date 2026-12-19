@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"bytes"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -37,8 +38,12 @@ func SafeMessage(reason string) string {
 
 // Classification is the deterministic page-classification outcome.
 type Classification struct {
-	IsArticle   bool
-	Reason      string // set when terminal rejection applies
+	IsArticle bool
+	Reason    string // set when terminal rejection applies
+	// Detail is a short, safe technical explanation of the concrete signal
+	// behind Reason (HTTP status, declared page type, measured ratios).
+	// It never contains raw network errors or denied page content.
+	Detail      string
 	ContentHash string
 	Title       string // extracted page/article title
 	Text        string // extracted main content (approved pages only)
@@ -52,27 +57,27 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 	// Availability: persistent client/server errors after retries are handled
 	// by the caller; here we classify the final response.
 	if doc.StatusCode == 404 || doc.StatusCode == 410 {
-		return Classification{Reason: ReasonUnavailable}
+		return Classification{Reason: ReasonUnavailable, Detail: fmt.Sprintf("http_status=%d", doc.StatusCode)}
 	}
 	if doc.StatusCode == 401 || doc.StatusCode == 403 {
 		// 403 can be a bot-block; treat as unavailable rather than paywall
 		// unless paywall signals are present.
-		if hasPaywallSignals(doc, extractHTMLText(string(doc.Body))) {
-			return Classification{Reason: ReasonPaywall}
+		if sig := paywallSignal(doc, extractHTMLText(string(doc.Body))); sig != "" {
+			return Classification{Reason: ReasonPaywall, Detail: fmt.Sprintf("http_status=%d; %s", doc.StatusCode, sig)}
 		}
-		return Classification{Reason: ReasonUnavailable}
+		return Classification{Reason: ReasonUnavailable, Detail: fmt.Sprintf("http_status=%d", doc.StatusCode)}
 	}
 	if doc.StatusCode >= 500 {
-		return Classification{Reason: ReasonUnavailable}
+		return Classification{Reason: ReasonUnavailable, Detail: fmt.Sprintf("http_status=%d", doc.StatusCode)}
 	}
 	if doc.StatusCode < 200 || doc.StatusCode >= 300 {
-		return Classification{Reason: ReasonUnavailable}
+		return Classification{Reason: ReasonUnavailable, Detail: fmt.Sprintf("http_status=%d", doc.StatusCode)}
 	}
 
 	content := ExtractContent(doc)
 	text := content.Text
-	if hasPaywallSignals(doc, text) {
-		return Classification{Reason: ReasonPaywall}
+	if sig := paywallSignal(doc, text); sig != "" {
+		return Classification{Reason: ReasonPaywall, Detail: sig}
 	}
 	// Explicit page-type verification: when the page declares itself
 	// (og:type meta or JSON-LD @type) as something other than an article —
@@ -83,22 +88,27 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 	// declarations changes nothing: heuristics below still decide.
 	ogType, jsonldTypes := declaredPageTypes(doc)
 	if !isArticleTypeDeclared(ogType, jsonldTypes) && isNonArticleTypeDeclared(ogType, jsonldTypes) {
-		return Classification{Reason: ReasonNotAnArticle, Title: content.Title}
+		return Classification{Reason: ReasonNotAnArticle, Title: content.Title, Detail: declaredTypesDetail(ogType, jsonldTypes)}
 	}
-	if looksLikeNonArticle(doc, content.Title) {
-		return Classification{Reason: ReasonNotAnArticle, Title: content.Title}
+	if sig := nonArticleSignal(doc, content.Title); sig != "" {
+		return Classification{Reason: ReasonNotAnArticle, Title: content.Title, Detail: sig}
 	}
 	// Require a substantial body of real prose. Boilerplate-only pages
 	// (navigation, listings) fall below this and are rejected rather than
 	// mis-analyzed.
-	if len(bytes.TrimSpace(doc.Body)) == 0 || len([]rune(strings.TrimSpace(text))) < minProseRunes {
-		if looksLikeListingPage(doc) {
-			return Classification{Reason: ReasonNotAnArticle, Title: content.Title}
+	proseRunes := len([]rune(strings.TrimSpace(text)))
+	if len(bytes.TrimSpace(doc.Body)) == 0 || proseRunes < minProseRunes {
+		if listing, sig := listingSignal(doc); listing {
+			return Classification{Reason: ReasonNotAnArticle, Title: content.Title, Detail: sig}
 		}
-		return Classification{Reason: ReasonUnprocessable, Title: content.Title}
+		detail := fmt.Sprintf("extracted prose %d runes below minimum %d", proseRunes, minProseRunes)
+		if len(bytes.TrimSpace(doc.Body)) == 0 {
+			detail = "empty response body"
+		}
+		return Classification{Reason: ReasonUnprocessable, Title: content.Title, Detail: detail}
 	}
-	if looksLikeListingPage(doc) {
-		return Classification{Reason: ReasonNotAnArticle, Title: content.Title}
+	if listing, sig := listingSignal(doc); listing {
+		return Classification{Reason: ReasonNotAnArticle, Title: content.Title, Detail: sig}
 	}
 	return Classification{
 		IsArticle:   true,
@@ -109,13 +119,13 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 	}
 }
 
-// looksLikeListingPage reports whether the page is a category/tag/listing
-// page rather than a single article. The signal is the share of visible text
-// that sits inside anchor tags: a listing page's text is mostly link titles,
-// while an article's text is mostly prose with a minority of links. Nav and
-// chrome are removed first so article pages with many menu links are not
-// misflagged.
-func looksLikeListingPage(doc *fetcher.Document) bool {
+// listingSignal reports whether the page is a category/tag/listing page
+// rather than a single article, and the measured signal behind that
+// decision. The signal is the share of visible text that sits inside anchor
+// tags: a listing page's text is mostly link titles, while an article's text
+// is mostly prose with a minority of links. Nav and chrome are removed first
+// so article pages with many menu links are not misflagged.
+func listingSignal(doc *fetcher.Document) (bool, string) {
 	body := string(doc.Body)
 	// Remove chrome before measuring so navigation links don't count.
 	seg := body
@@ -125,15 +135,16 @@ func looksLikeListingPage(doc *fetcher.Document) bool {
 	linkTextLen := anchorTextLen(seg)
 	totalTextLen := len([]rune(normalizeText(stripTags(seg))))
 	if totalTextLen == 0 {
-		return false
+		return false, ""
 	}
 	linkCount := strings.Count(strings.ToLower(seg), "<a ")
 	// Majority of the visible text being link text, across many links,
 	// indicates a listing/index page rather than an article.
-	if linkCount >= 10 && float64(linkTextLen)/float64(totalTextLen) > 0.6 {
-		return true
+	ratio := float64(linkTextLen) / float64(totalTextLen)
+	if linkCount >= 10 && ratio > 0.6 {
+		return true, fmt.Sprintf("link text ratio %.2f over 0.60 across %d links", ratio, linkCount)
 	}
-	return false
+	return false, ""
 }
 
 // anchorTextLen returns the total length of text contained within <a> tags.
@@ -148,12 +159,13 @@ func anchorTextLen(s string) int {
 	return total
 }
 
-// hasPaywallSignals detects access controls from (a) dedicated meta tags and
-// headers and (b) the VISIBLE text of the page. It deliberately does not
+// paywallSignal detects access controls from (a) dedicated meta tags and
+// headers and (b) the VISIBLE text of the page, returning a short description
+// of the first signal found ("" when none). It deliberately does not
 // substring-match raw HTML: citation attributes such as
 // title="Paid subscription required" describe a *referenced* source, not the
 // page itself, and must not trigger a paywall rejection.
-func hasPaywallSignals(doc *fetcher.Document, visibleText string) bool {
+func paywallSignal(doc *fetcher.Document, visibleText string) string {
 	raw := strings.ToLower(string(doc.Body))
 	// Dedicated paywall meta tags / structured markers.
 	metaSignals := []string{
@@ -166,11 +178,11 @@ func hasPaywallSignals(doc *fetcher.Document, visibleText string) bool {
 	}
 	for _, s := range metaSignals {
 		if strings.Contains(raw, s) {
-			return true
+			return fmt.Sprintf("paywall marker in page markup: %s", s)
 		}
 	}
 	if strings.Contains(strings.ToLower(doc.Header.Get("X-Paywall")), "true") {
-		return true
+		return "X-Paywall response header present"
 	}
 	// Strong phrases in the visible text only.
 	text := strings.ToLower(visibleText)
@@ -185,27 +197,59 @@ func hasPaywallSignals(doc *fetcher.Document, visibleText string) bool {
 	}
 	for _, s := range textSignals {
 		if strings.Contains(text, s) {
-			return true
+			return fmt.Sprintf("paywall text signal %q in visible text", s)
 		}
 	}
-	return false
+	return ""
 }
 
-func looksLikeNonArticle(doc *fetcher.Document, title string) bool {
-	title = strings.ToLower(title)
+// nonArticleSignal returns a short description when the page is clearly not
+// an article by title or content type ("" otherwise).
+func nonArticleSignal(doc *fetcher.Document, title string) string {
+	lower := strings.ToLower(title)
 	nonArticleTitles := []string{"login", "sign in", "search results", "404", "not found", "error"}
 	for _, t := range nonArticleTitles {
-		if strings.Contains(title, t) {
-			return true
+		if strings.Contains(lower, t) {
+			return fmt.Sprintf("page title matches non-article signal %q", t)
 		}
 	}
 	// Binary or non-HTML content types that slipped through.
 	ct := strings.ToLower(doc.ContentType)
 	if strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "video/") ||
 		strings.HasPrefix(ct, "application/octet-stream") || strings.HasPrefix(ct, "application/pdf") {
-		return true
+		return fmt.Sprintf("content type %q is not an article", ct)
 	}
-	return false
+	return ""
+}
+
+// declaredTypesDetail builds a safe, truncated summary of the page's explicit
+// type declarations for the technical rejection reason. Declaration values
+// come from the fetched page, so they are sanitized and length-capped.
+func declaredTypesDetail(ogType string, jsonldTypes []string) string {
+	var parts []string
+	if og := truncate(ogType, 40); og != "" {
+		parts = append(parts, "og:type="+og)
+	}
+	seen := map[string]bool{}
+	var types []string
+	for _, t := range jsonldTypes {
+		t = truncate(t, 40)
+		if t == "" || seen[strings.ToLower(t)] {
+			continue
+		}
+		seen[strings.ToLower(t)] = true
+		types = append(types, t)
+		if len(types) >= 5 {
+			break
+		}
+	}
+	if len(types) > 0 {
+		parts = append(parts, "jsonld types: "+strings.Join(types, ", "))
+	}
+	if len(parts) == 0 {
+		return "non-article page type declared"
+	}
+	return "declared " + strings.Join(parts, "; ")
 }
 
 // --- Declared page-type verification (og:type meta + JSON-LD @type) ---

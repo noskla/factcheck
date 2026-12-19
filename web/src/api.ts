@@ -39,6 +39,10 @@ export interface AnalysisResponse {
   attempted_at?: string;
   rejection_reason?: string;
   rejection_message?: string;
+  /** Short, safe technical explanation of the concrete rejection signal
+   * (HTTP status, declared page type, measured ratios). Absent on rejections
+   * stored before this field existed. */
+  rejection_detail?: string;
   rescan_available_at?: string;
   analyzer_version?: string;
   source_limit: number;

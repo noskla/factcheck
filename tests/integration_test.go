@@ -345,6 +345,10 @@ func TestIntegration_RejectionNegativeCache(t *testing.T) {
 			if done.RejectionReason == nil || *done.RejectionReason != fx.reason {
 				t.Fatalf("reason = %v, want %q", done.RejectionReason, fx.reason)
 			}
+			// Every rejection carries a safe technical detail of the signal.
+			if done.RejectionDetail == nil || *done.RejectionDetail == "" {
+				t.Fatal("rejected analysis must carry a technical detail")
+			}
 			// Rejected attempts must not carry scores.
 			if done.Category != nil || done.MisinformationLevel != nil ||
 				done.ManipulationLevel != nil || done.BiasValue != nil {
@@ -369,6 +373,9 @@ func TestIntegration_RejectionNegativeCache(t *testing.T) {
 			}
 			if resp2.RejectionReason == nil || *resp2.RejectionReason != fx.reason {
 				t.Fatalf("cached reason = %v, want %q", resp2.RejectionReason, fx.reason)
+			}
+			if resp2.RejectionDetail == nil || *resp2.RejectionDetail != *done.RejectionDetail {
+				t.Fatalf("cached detail = %v, want %q", resp2.RejectionDetail, *done.RejectionDetail)
 			}
 			if resp2.AttemptedAt == nil || *resp2.AttemptedAt != analysis.FormatRFC3339UTC(*done.AttemptedAt) {
 				t.Fatal("cached rejection must show the original attempt time")

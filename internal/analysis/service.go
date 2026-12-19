@@ -29,21 +29,24 @@ func NewService(db *sql.DB, clock Clock, tickets *websocket.TicketStore) *Servic
 
 // SubmitResponse is the API result of POST /api/analyses.
 type SubmitResponse struct {
-	Status              string      `json:"status"` // cached_success, cached_rejection, queued, running, blocked
-	AnalysisID          string      `json:"analysis_id"`
-	Title               *string     `json:"title,omitempty"` // extracted article title
-	WSURL               string      `json:"ws_url,omitempty"`
-	Ticket              string      `json:"ticket,omitempty"`
-	Category            *string     `json:"category,omitempty"`
-	MisinformationLevel *int        `json:"misinformation_level,omitempty"`
-	ManipulationLevel   *int        `json:"manipulation_level,omitempty"`
-	BiasValue           *int        `json:"bias_value,omitempty"`
-	BiasApplicable      bool        `json:"bias_applicable"`
-	Rationale           *string     `json:"rationale,omitempty"`
-	ScannedAt           *string     `json:"scanned_at,omitempty"`
-	AttemptedAt         *string     `json:"attempted_at,omitempty"`
-	RejectionReason     *string     `json:"rejection_reason,omitempty"`
-	RejectionMessage    *string     `json:"rejection_message,omitempty"`
+	Status              string  `json:"status"` // cached_success, cached_rejection, queued, running, blocked
+	AnalysisID          string  `json:"analysis_id"`
+	Title               *string `json:"title,omitempty"` // extracted article title
+	WSURL               string  `json:"ws_url,omitempty"`
+	Ticket              string  `json:"ticket,omitempty"`
+	Category            *string `json:"category,omitempty"`
+	MisinformationLevel *int    `json:"misinformation_level,omitempty"`
+	ManipulationLevel   *int    `json:"manipulation_level,omitempty"`
+	BiasValue           *int    `json:"bias_value,omitempty"`
+	BiasApplicable      bool    `json:"bias_applicable"`
+	Rationale           *string `json:"rationale,omitempty"`
+	ScannedAt           *string `json:"scanned_at,omitempty"`
+	AttemptedAt         *string `json:"attempted_at,omitempty"`
+	RejectionReason     *string `json:"rejection_reason,omitempty"`
+	RejectionMessage    *string `json:"rejection_message,omitempty"`
+	// RejectionDetail is a short, safe technical explanation of the concrete
+	// signal behind the rejection (HTTP status, declared page type, etc.).
+	RejectionDetail     *string     `json:"rejection_detail,omitempty"`
 	RescanAvailableAt   string      `json:"rescan_available_at,omitempty"`
 	AnalyzerVersion     string      `json:"analyzer_version,omitempty"`
 	SourceLimit         int         `json:"source_limit"`
@@ -172,6 +175,7 @@ func (s *Service) GetAnalysis(ctx context.Context, id string) (*SubmitResponse, 
 	case "rejected":
 		resp.RejectionReason = a.RejectionReason
 		resp.RejectionMessage = a.RejectionMessage
+		resp.RejectionDetail = a.RejectionDetail
 		if a.AttemptedAt != nil {
 			v := FormatRFC3339UTC(*a.AttemptedAt)
 			resp.AttemptedAt = &v
@@ -364,6 +368,7 @@ func (s *Service) cachedRejectionResponse(r *storage.URLRejection) *SubmitRespon
 		AnalysisID:          r.AnalysisID,
 		RejectionReason:     &r.ReasonCode,
 		RejectionMessage:    &r.SafeMessage,
+		RejectionDetail:     r.Detail,
 		AttemptedAt:         &attempted,
 		RescanAvailableAt:   FormatRFC3339UTC(RescanAvailableAt(r.AttemptedAt)),
 		SourceLimit:         MaxSourcesPerAnalysis,

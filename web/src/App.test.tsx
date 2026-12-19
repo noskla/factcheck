@@ -81,6 +81,7 @@ function rejectionResponse(overrides: Partial<AnalysisResponse> = {}): AnalysisR
     bias_applicable: false,
     rejection_reason: "paywall_or_login_required",
     rejection_message: "This article requires a subscription or login, so it cannot be analyzed.",
+    rejection_detail: 'paywall text signal "subscription required to continue" in visible text',
     attempted_at: "2025-06-01T12:00:00Z",
     rescan_available_at: "2025-06-15T12:00:00Z",
     source_limit: 100,
@@ -288,11 +289,27 @@ describe("cached rejection", () => {
     expect(
       screen.getByText("This article requires a subscription or login, so it cannot be analyzed."),
     ).toBeInTheDocument();
+    // The technical reason is shown alongside the safe message.
+    expect(screen.getByText(content.technicalReasonLabel)).toBeInTheDocument();
+    expect(screen.getByText("paywall_or_login_required")).toBeInTheDocument();
+    expect(
+      screen.getByText('paywall text signal "subscription required to continue" in visible text'),
+    ).toBeInTheDocument();
     // No fabricated scores on rejected pages.
     expect(screen.queryByText(/\/100/)).not.toBeInTheDocument();
     expect(screen.queryByText(content.misinformationLabel)).not.toBeInTheDocument();
     // No success disclaimer on a rejection.
     expect(screen.queryByText(content.disclaimer)).not.toBeInTheDocument();
+  });
+
+  it("hides the technical reason block when the backend provides none", async () => {
+    mockFetchOnce(
+      rejectionResponse({ rejection_reason: undefined, rejection_detail: undefined }),
+    );
+    render(<App />);
+    await submitUrl();
+    expect(await screen.findByText(content.rejectionTitle)).toBeInTheDocument();
+    expect(screen.queryByText(content.technicalReasonLabel)).not.toBeInTheDocument();
   });
 
   it.each([

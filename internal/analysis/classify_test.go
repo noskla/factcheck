@@ -104,6 +104,44 @@ func TestRejectedPagesGetNoScores(t *testing.T) {
 	}
 }
 
+// TestClassifyPageDetail ensures every rejection carries a safe technical
+// explanation of the concrete signal, and approved articles carry none.
+func TestClassifyPageDetail(t *testing.T) {
+	tests := []struct {
+		name       string
+		doc        *fetcher.Document
+		wantDetail string // substring; "" means detail must be empty
+	}{
+		{name: "404", doc: doc(404, "text/html", "not found"), wantDetail: "http_status=404"},
+		{name: "503", doc: doc(503, "text/html", "error"), wantDetail: "http_status=503"},
+		{name: "paywall text", doc: doc(200, "text/html", `<html><body>paywall: subscription required to continue reading</body></html>`), wantDetail: "paywall text signal"},
+		{name: "paywall meta", doc: doc(200, "text/html", `<html><head><meta name="citation_paywall" content="true"></head><body>`+strings.Repeat("text ", 100)+`</body></html>`), wantDetail: "paywall marker"},
+		{name: "declared feed", doc: doc(200, "text/html", `<html><head><meta property="og:type" content="website"><script type="application/ld+json">{"@type":"WebSite"}</script></head><body>`+strings.Repeat("post text ", 100)+`</body></html>`), wantDetail: "og:type=website"},
+		{name: "login title", doc: doc(200, "text/html", `<html><head><title>Login</title></head><body>`+strings.Repeat("sign in ", 60)+`</body></html>`), wantDetail: "page title"},
+		{name: "pdf", doc: doc(200, "application/pdf", "%PDF-1.4"), wantDetail: "content type"},
+		{name: "too little prose", doc: doc(200, "text/html", `<html><body><article>hi</article></body></html>`), wantDetail: "below minimum 400"},
+		{name: "empty body", doc: doc(200, "text/html", ``), wantDetail: "empty response body"},
+		{name: "valid article has no detail", doc: doc(200, "text/html", longArticle), wantDetail: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ClassifyPage(tt.doc)
+			if tt.wantDetail == "" {
+				if got.Detail != "" {
+					t.Fatalf("Detail = %q, want empty for approved article", got.Detail)
+				}
+				return
+			}
+			if got.Reason == "" {
+				t.Fatal("expected a rejection")
+			}
+			if !strings.Contains(got.Detail, tt.wantDetail) {
+				t.Fatalf("Detail = %q, want substring %q", got.Detail, tt.wantDetail)
+			}
+		})
+	}
+}
+
 func TestExtractHTMLTextStripsBoilerplate(t *testing.T) {
 	body := `<html><body><nav>navigation links</nav><header>header</header><article>` +
 		strings.Repeat("Readable article text. ", 30) +
@@ -132,5 +170,8 @@ func TestClassifyPageListingPage(t *testing.T) {
 	got := ClassifyPage(doc(200, "text/html", b.String()))
 	if got.IsArticle {
 		t.Fatalf("link-dominated listing page must not be an article (reason=%q)", got.Reason)
+	}
+	if !strings.Contains(got.Detail, "link text ratio") {
+		t.Fatalf("listing rejection must explain the measured ratio, got detail %q", got.Detail)
 	}
 }
