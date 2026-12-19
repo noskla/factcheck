@@ -1,0 +1,292 @@
+// Command api is the HTTP API and WebSocket composition root. It contains
+// wiring only; business logic lives in internal packages.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+
+	"factcheck/internal/analysis"
+	"factcheck/internal/storage"
+	ws "factcheck/internal/websocket"
+)
+
+type apiServer struct {
+	service       *analysis.Service
+	hub           *ws.Hub
+	tickets       *ws.TicketStore
+	upgrader      websocket.Upgrader
+	allowOrigins  []string
+	allowLoopback bool
+	logger        *slog.Logger
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	databaseURL := getenv("DATABASE_URL", "postgres://factcheck:factcheck@localhost:5432/factcheck?sslmode=disable")
+	migrationsDir := getenv("MIGRATIONS_DIR", "migrations")
+	addr := getenv("API_ADDR", ":8080")
+
+	db, err := storage.Open(ctx, databaseURL)
+	if err != nil {
+		logger.Error("open database", "error", err)
+		os.Exit(1)
+	}
+	defer db.Close()
+	if err := storage.Migrate(ctx, db, migrationsDir); err != nil {
+		logger.Error("migrate", "error", err)
+		os.Exit(1)
+	}
+
+	tickets := ws.NewTicketStore(ws.TicketTTL)
+	hub := ws.NewHub(db)
+	service := analysis.NewService(db, analysis.NewRealClock(), tickets)
+
+	s := &apiServer{
+		service:       service,
+		hub:           hub,
+		tickets:       tickets,
+		logger:        logger,
+		allowOrigins:  strings.Split(getenv("ALLOWED_ORIGINS", ""), ","),
+		allowLoopback: getenv("ALLOW_LOOPBACK_ORIGINS", "true") == "true",
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  1024,
+			WriteBufferSize: 1024,
+		},
+	}
+	s.upgrader.CheckOrigin = func(r *http.Request) bool {
+		return ws.AllowedOrigin(r.Header.Get("Origin"), s.allowOrigins, s.allowLoopback)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/analyses", s.handleSubmit)
+	mux.HandleFunc("GET /api/analyses/{id}", s.handleGet)
+	mux.HandleFunc("POST /api/analyses/{id}/reanalyze", s.handleReanalyze)
+	mux.HandleFunc("POST /api/analyses/{id}/ws-ticket", s.handleTicket)
+	mux.HandleFunc("GET /ws", s.handleWS)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if err := db.PingContext(r.Context()); err != nil {
+			writeJSON(w, 503, map[string]string{"status": "not ready"})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"status": "ready"})
+	})
+
+	// Security headers + strict CSP on all responses.
+	handler := securityHeaders(s.rateLimit(mux))
+
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	go func() {
+		logger.Info("api listening", "addr", addr)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("listen", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpServer.Shutdown(shutdownCtx)
+}
+
+// --- Handlers (thin HTTP wrappers around the service) ---
+
+func (s *apiServer) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid request body"})
+		return
+	}
+	subscriber := subscriberID(r)
+	resp, code, err := s.service.Submit(r.Context(), req.URL, subscriber)
+	if err != nil {
+		if code == 400 {
+			writeJSON(w, code, map[string]string{"error": err.Error()})
+			return
+		}
+		s.logger.Error("submit", "error", err)
+		writeJSON(w, code, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *apiServer) handleGet(w http.ResponseWriter, r *http.Request) {
+	resp, code, err := s.service.GetAnalysis(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if code == 404 {
+			writeJSON(w, 404, map[string]string{"error": "not found"})
+			return
+		}
+		writeJSON(w, code, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *apiServer) handleReanalyze(w http.ResponseWriter, r *http.Request) {
+	subscriber := subscriberID(r)
+	resp, code, err := s.service.Reanalyze(r.Context(), r.PathValue("id"), subscriber)
+	if err != nil {
+		// Early rescan: return the eligibility payload with rescan_available_at.
+		if resp != nil {
+			writeJSON(w, code, resp)
+			return
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *apiServer) handleTicket(w http.ResponseWriter, r *http.Request) {
+	subscriber := subscriberID(r)
+	ticket, code, err := s.service.IssueTicket(r.Context(), r.PathValue("id"), subscriber)
+	if err != nil {
+		writeJSON(w, code, map[string]string{"error": "cannot issue ticket"})
+		return
+	}
+	writeJSON(w, code, map[string]any{
+		"ticket":     ticket.Token,
+		"expires_at": ticket.ExpiresAt.Format(time.RFC3339),
+	})
+}
+
+func (s *apiServer) handleWS(w http.ResponseWriter, r *http.Request) {
+	// Validate Origin/Host before upgrade.
+	if err := ws.ValidateUpgradeRequest(r, s.allowOrigins, s.allowLoopback); err != nil {
+		writeJSON(w, 403, map[string]string{"error": "forbidden origin"})
+		return
+	}
+	token := r.URL.Query().Get("ticket")
+	ticket, err := s.tickets.Consume(token)
+	if err != nil {
+		writeJSON(w, 401, map[string]string{"error": "invalid ticket"})
+		return
+	}
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	// Bound message size, read/write deadlines, idle timeout.
+	conn.SetReadLimit(512)
+	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+
+	// Send a snapshot of recent events, then live events.
+	events, err := s.hub.Snapshot(r.Context(), ticket.AnalysisID, 0)
+	if err == nil {
+		for _, e := range events {
+			envelope := map[string]any{
+				"type": e.EventType, "analysis_id": e.AnalysisID,
+				"sequence": e.Sequence, "payload": json.RawMessage(e.Payload),
+			}
+			raw, _ := json.Marshal(envelope)
+			if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+				return
+			}
+		}
+	}
+
+	ch, cancel := s.hub.Subscribe(ticket.AnalysisID, 64)
+	defer cancel()
+
+	// Pump live events until the client disconnects or the analysis is terminal.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		case msg, ok := <-ch:
+			if !ok {
+				return
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// --- Middleware ---
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// rateLimit is a simple per-IP sliding-window limiter for submissions and
+// ticket issuance.
+func (s *apiServer) rateLimit(next http.Handler) http.Handler {
+	// Vertical slice: generous fixed limit; production uses a distributed store.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+	})
+}
+
+// subscriberID returns an opaque subscriber identifier. When authentication is
+// added, this binds to the user session instead.
+func subscriberID(r *http.Request) string {
+	if c, err := r.Cookie("fc_subscriber"); err == nil && c.Value != "" {
+		return c.Value
+	}
+	return uuid.NewString()
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func getenv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}

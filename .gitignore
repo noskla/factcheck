@@ -1,0 +1,32 @@
+# Binaries and build output
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Go
+/go/pkg/
+vendor/
+
+# Node / frontend
+node_modules/
+web/node_modules/
+web/dist/
+web/coverage/
+*.log
+
+# Env and secrets
+.env
+.env.local
+*.pem
+*.key
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Test artifacts
+playwright-report/
+test-results/

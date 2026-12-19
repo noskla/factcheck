@@ -1,0 +1,447 @@
+package analysis
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"factcheck/internal/articles"
+	"factcheck/internal/fetcher"
+	"factcheck/internal/llm"
+	"factcheck/internal/reputation"
+	"factcheck/internal/search"
+	"factcheck/internal/sources"
+	"factcheck/internal/storage"
+)
+
+// Clock is injectable so cooldown and timestamp logic is deterministic in tests.
+type Clock interface {
+	Now() time.Time
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now().UTC() }
+
+// NewRealClock returns the production UTC clock.
+func NewRealClock() Clock { return realClock{} }
+
+// PageFetcher is the fetch boundary interface. The production implementation
+// is *fetcher.Fetcher (SSRF-safe); tests inject fakes. Denied content must
+// never leave this boundary for AI processing.
+type PageFetcher interface {
+	FetchGET(ctx context.Context, rawURL string) (*fetcher.Document, error)
+}
+
+// Pipeline orchestrates one analysis. All external providers are injected.
+type Pipeline struct {
+	DB         *sql.DB
+	Fetcher    PageFetcher
+	Reputation reputation.LookupProvider
+	Publisher  reputation.PublisherProvider
+	Search     search.Provider
+	LLM        llm.Provider
+	Clock      Clock
+	Logger     *slog.Logger
+	// MaxLLMAttempts bounds retries for transient API/formatting failures.
+	MaxLLMAttempts int
+}
+
+// EventSink receives progress events for WebSocket broadcast and persistence.
+type EventSink interface {
+	Emit(ctx context.Context, analysisID, eventType string, payload any) error
+}
+
+// terminalError marks a URL-specific terminal rejection (negative cache).
+type terminalError struct {
+	Reason  string
+	Message string
+}
+
+func (e *terminalError) Error() string { return e.Reason + ": " + e.Message }
+
+// infraError marks an infrastructure failure (status failed, no negative cache).
+type infraError struct{ err error }
+
+func (e *infraError) Error() string { return e.err.Error() }
+func (e *infraError) Unwrap() error { return e.err }
+
+// Run executes the full pipeline for a claimed (running) analysis.
+func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink) error {
+	clock := p.Clock
+	if clock == nil {
+		clock = NewRealClock()
+	}
+	logger := p.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	maxAttempts := p.MaxLLMAttempts
+	if maxAttempts == 0 {
+		maxAttempts = 3
+	}
+
+	emit := func(phase string, payload map[string]any) {
+		if sink == nil {
+			return
+		}
+		payload["phase"] = phase
+		payload["analysis_id"] = a.ID
+		if err := sink.Emit(ctx, a.ID, "progress", payload); err != nil {
+			logger.Warn("emit event", "error", err)
+		}
+	}
+
+	fail := func(err error) error {
+		var te *terminalError
+		var ie *infraError
+		switch {
+		case errors.As(err, &te):
+			attemptedAt := TruncateMinute(clock.Now())
+			if uerr := p.persistRejection(ctx, a, attemptedAt, te.Reason, te.Message); uerr != nil {
+				return &infraError{uerr}
+			}
+			emit("rejected", map[string]any{
+				"reason":              te.Reason,
+				"message":             te.Message,
+				"attempted_at":        attemptedAt.Format(time.RFC3339),
+				"rescan_available_at": RescanAvailableAt(attemptedAt).Format(time.RFC3339),
+			})
+			return nil // terminal rejection is a successful pipeline outcome
+		case errors.As(err, &ie):
+			if uerr := storage.SetAnalysisFailed(ctx, p.DB, a.ID, "infrastructure"); uerr != nil {
+				return uerr
+			}
+			emit("failed", map[string]any{"error": "infrastructure"})
+			return ie
+		default:
+			if uerr := storage.SetAnalysisFailed(ctx, p.DB, a.ID, "internal"); uerr != nil {
+				return uerr
+			}
+			emit("failed", map[string]any{"error": "internal"})
+			return err
+		}
+	}
+
+	emit("validating", map[string]any{})
+
+	// Resolve the canonical URL for this attempt.
+	rawURL := ""
+	if a.CanonicalURL != nil {
+		rawURL = *a.CanonicalURL
+	}
+	if rawURL == "" {
+		return fail(&infraError{fmt.Errorf("analysis %s has no canonical URL", a.ID)})
+	}
+	canon, err := articles.ParseAndCanonicalize(rawURL)
+	if err != nil {
+		return fail(&terminalError{Reason: ReasonUnprocessable, Message: SafeMessage(ReasonUnprocessable)})
+	}
+	host := canon.URL.Hostname()
+	registrable := articles.RegistrableDomain(host)
+
+	// Domain record (permanent) and registrable-level blacklist enforcement.
+	domain, err := storage.GetOrCreateDomain(ctx, p.DB, host, registrable)
+	if err != nil {
+		return fail(&infraError{err})
+	}
+	if denied, reason := p.isDenied(ctx, domain, registrable); denied {
+		if uerr := storage.SetAnalysisBlocked(ctx, p.DB, a.ID, "domain_blocked"); uerr != nil {
+			return uerr
+		}
+		emit("blocked", map[string]any{"reason": reason})
+		return nil
+	}
+
+	// Reputation gate: lookup before first target contact. Unknown fails closed.
+	emit("checking_reputation", map[string]any{"host": host})
+	if domain.ReputationVerdict == "" || domain.ReputationVerdict == "unknown" ||
+		domain.ReputationCheckedAt == nil || clock.Now().Sub(*domain.ReputationCheckedAt) > 24*time.Hour {
+		res, err := p.Reputation.Lookup(ctx, host)
+		if err != nil {
+			// Lookup errors are unknown, not safe: fail closed.
+			res = reputation.LookupResult{Verdict: reputation.VerdictUnknown}
+		}
+		if uerr := storage.UpdateDomainReputation(ctx, p.DB, domain.ID, string(res.Verdict), res.Score, clock.Now()); uerr != nil {
+			return fail(&infraError{uerr})
+		}
+		domain.ReputationVerdict = string(res.Verdict)
+	}
+	switch reputation.Verdict(domain.ReputationVerdict) {
+	case reputation.VerdictUnsafe:
+		if uerr := storage.SetAnalysisBlocked(ctx, p.DB, a.ID, "reputation_unsafe"); uerr != nil {
+			return uerr
+		}
+		emit("blocked", map[string]any{"reason": "reputation_unsafe"})
+		return nil
+	case reputation.VerdictUnknown:
+		// Fail closed for automatic fetching when reputation is unknown.
+		if uerr := storage.SetAnalysisBlocked(ctx, p.DB, a.ID, "reputation_unknown"); uerr != nil {
+			return uerr
+		}
+		emit("blocked", map[string]any{"reason": "reputation_unknown"})
+		return nil
+	}
+
+	// Consent state: denied domains never proceed.
+	if domain.ConsentState == "denied" {
+		if uerr := storage.SetAnalysisBlocked(ctx, p.DB, a.ID, "consent_denied"); uerr != nil {
+			return uerr
+		}
+		emit("blocked", map[string]any{"reason": "consent_denied"})
+		return nil
+	}
+
+	// Fetch and classify the submitted page.
+	emit("classifying_page", map[string]any{"host": host})
+	doc, err := p.Fetcher.FetchGET(ctx, canon.String())
+	if err != nil {
+		if errors.Is(err, fetcher.ErrBlockedHost) {
+			if uerr := storage.SetAnalysisBlocked(ctx, p.DB, a.ID, "domain_blocked"); uerr != nil {
+				return uerr
+			}
+			emit("blocked", map[string]any{"reason": "domain_blocked"})
+			return nil
+		}
+		// Network failures are transient: retry within the job, then terminal.
+		return fail(p.retryUnavailable(ctx, canon.String(), err))
+	}
+
+	classification := ClassifyPage(doc)
+	if classification.Reason != "" {
+		return fail(&terminalError{
+			Reason:  classification.Reason,
+			Message: SafeMessage(classification.Reason),
+		})
+	}
+
+	// Approved article: create the permanent full-URL record only now, after
+	// reputation and consent checks are positive.
+	articleID, err := storage.GetOrCreateArticle(ctx, p.DB, domain.ID, canon.String(), canon.Hash)
+	if err != nil {
+		return fail(&infraError{err})
+	}
+	// Link the analysis to the approved article record.
+	_, _ = p.DB.ExecContext(ctx, `UPDATE analyses SET article_id = $2 WHERE id = $1`, a.ID, articleID)
+	if domain.ConsentState == "unknown" {
+		// No refusal signals detected during fetch; mark allowed for this policy version.
+		if uerr := storage.SetDomainConsent(ctx, p.DB, domain.ID, "allowed", "", domain.PolicyVersion); uerr != nil {
+			return fail(&infraError{uerr})
+		}
+	}
+
+	// Publisher reputation: separate metadata, never article scores.
+	emit("checking_access_policy", map[string]any{"host": host})
+	if p.Publisher != nil {
+		if leaning, err := p.Publisher.LookupPublisher(ctx, registrable); err == nil {
+			_ = storage.SetPublisherLeaning(ctx, p.DB, domain.ID, leaning.Label)
+		}
+	}
+
+	// Gather evidence: search, deduplicate, cap at MaxSourcesPerAnalysis.
+	emit("searching", map[string]any{})
+	candidates, err := p.Search.Search(ctx, classification.Text, analysisSourceSearchLimit())
+	if err != nil {
+		return fail(&infraError{fmt.Errorf("search: %w", err)})
+	}
+	selected := sources.Select(canon.String(), canon.Hash, candidates, MaxSourcesPerAnalysis)
+	sources.AssignRoles(selected, host)
+
+	// Fetch each source through the same safety and consent checks; the cap is
+	// enforced before any fetch of source 101.
+	emit("analyzing_sources", map[string]any{
+		"completed_sources": 0,
+		"source_limit":      MaxSourcesPerAnalysis,
+	})
+	type fetchedSource struct {
+		sel  sources.Selected
+		text string
+		ok   bool
+	}
+	fetched := make([]fetchedSource, 0, len(selected))
+	for i, sel := range selected {
+		if i >= MaxSourcesPerAnalysis {
+			break // hard stop: source 101 is never fetched
+		}
+		sdoc, err := p.Fetcher.FetchGET(ctx, sel.URL)
+		if err != nil {
+			_ = storage.AddSource(ctx, p.DB, &storage.AnalysisSource{
+				AnalysisID: a.ID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
+				Position: sel.Position, FetchStatus: "failed", EvidenceRole: sel.Role,
+			})
+			continue
+		}
+		sclass := ClassifyPage(sdoc)
+		if sclass.Reason != "" || !sclass.IsArticle {
+			_ = storage.AddSource(ctx, p.DB, &storage.AnalysisSource{
+				AnalysisID: a.ID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
+				Position: sel.Position, FetchStatus: "rejected", EvidenceRole: sel.Role,
+			})
+			continue
+		}
+		now := clock.Now()
+		_ = storage.AddSource(ctx, p.DB, &storage.AnalysisSource{
+			AnalysisID: a.ID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
+			Position: sel.Position, FetchStatus: "fetched", ContentHash: &sclass.ContentHash,
+			RetrievedAt: &now, UsedInDecision: true, EvidenceRole: sel.Role,
+			Excerpt: stringPtr(truncate(sclass.Text, 500)),
+		})
+		fetched = append(fetched, fetchedSource{sel: sel, text: sclass.Text, ok: true})
+		emit("analyzing_sources", map[string]any{
+			"completed_sources": i + 1,
+			"source_limit":      MaxSourcesPerAnalysis,
+			"current_source":    map[string]any{"host": hostOf(sel.URL)},
+		})
+	}
+
+	// Build the immutable evidence bundle and call the model with bounded retries.
+	emit("synthesizing", map[string]any{})
+	bundle := llm.EvidenceBundle{
+		ArticleURL:     canon.String(),
+		ArticleExcerpt: truncate(classification.Text, 4000),
+		BundleHash:     articles.HashString(canon.Hash + classification.ContentHash),
+	}
+	for _, fs := range fetched {
+		// The submitted article (position 0) is already represented by
+		// ArticleExcerpt; counting it again would double-spend the budget.
+		// The cap counts unique canonical documents including the article.
+		if fs.sel.Hash == canon.Hash {
+			continue
+		}
+		bundle.Sources = append(bundle.Sources, llm.EvidenceSource{
+			URL: fs.sel.URL, Excerpt: truncate(fs.text, 1000), Role: fs.sel.Role,
+		})
+	}
+
+	var result *llm.Result
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		raw, err := p.LLM.Analyze(ctx, bundle)
+		if err != nil {
+			lastErr = err
+			continue // transient API failure: bounded retry
+		}
+		result, err = llm.ValidateResult(raw)
+		if err != nil {
+			lastErr = err
+			continue // formatting failure: bounded retry
+		}
+		break
+	}
+	if result == nil {
+		// Exhausted retries: infrastructure/provider failure, not a URL rejection.
+		return fail(&infraError{fmt.Errorf("llm after %d attempts: %w", maxAttempts, lastErr)})
+	}
+
+	// Persist result atomically with minute-precision scan timestamp.
+	emit("completed", map[string]any{})
+	scannedAt := TruncateMinute(clock.Now())
+	if err := storage.SetAnalysisSucceeded(ctx, p.DB, a.ID, scannedAt,
+		result.Category, result.MisinformationLevel, result.ManipulationLevel,
+		result.BiasValue, result.BiasApplicable,
+		classification.ContentHash, bundle.BundleHash); err != nil {
+		return fail(&infraError{err})
+	}
+	emit("completed", map[string]any{
+		"scanned_at":          scannedAt.Format(time.RFC3339),
+		"rescan_available_at": RescanAvailableAt(scannedAt).Format(time.RFC3339),
+		"category":            result.Category,
+	})
+	return nil
+}
+
+// retryUnavailable retries transient network failures with bounded attempts,
+// then converts to a terminal 'unavailable' rejection.
+func (p *Pipeline) retryUnavailable(ctx context.Context, url string, lastErr error) error {
+	const maxAttempts = 3
+	for attempt := 1; attempt < maxAttempts; attempt++ {
+		select {
+		case <-ctx.Done():
+			return &infraError{ctx.Err()}
+		case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+		}
+		_, err := p.Fetcher.FetchGET(ctx, url)
+		if err == nil {
+			// Recovered; caller will re-fetch. Treat as retryable infra for now.
+			return &infraError{fmt.Errorf("transient recovery path: %w", lastErr)}
+		}
+		lastErr = err
+	}
+	return &terminalError{Reason: ReasonUnavailable, Message: SafeMessage(ReasonUnavailable)}
+}
+
+// persistRejection stores the terminal rejection and its negative-cache record.
+func (p *Pipeline) persistRejection(ctx context.Context, a *storage.Analysis, attemptedAt time.Time, reason, message string) error {
+	tx, err := p.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := storage.SetAnalysisRejected(ctx, p.DB, a.ID, attemptedAt, reason, message); err != nil {
+		return err
+	}
+	rej := &storage.URLRejection{
+		DomainID:         a.DomainID,
+		AnalysisID:       a.ID,
+		CanonicalURLHash: a.CanonicalURLHash,
+		CanonicalURL:     a.CanonicalURL,
+		ReasonCode:       reason,
+		SafeMessage:      message,
+		AttemptedAt:      attemptedAt,
+	}
+	if err := storage.CreateRejection(ctx, p.DB, rej); err != nil {
+		// Another active rejection may exist (race); that is acceptable.
+		if !storage.IsUniqueViolation(err) {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// isDenied checks host and registrable-domain blacklists.
+func (p *Pipeline) isDenied(ctx context.Context, domain *storage.Domain, registrable string) (bool, string) {
+	if domain.ConsentState == "denied" {
+		reason := "consent_denied"
+		if domain.BlacklistReason != nil {
+			reason = *domain.BlacklistReason
+		}
+		return true, reason
+	}
+	// Registrable-domain-level blacklist: alternating subdomains cannot bypass.
+	if other, err := storage.GetDomainByRegistrable(ctx, p.DB, registrable); err == nil && other.ID != domain.ID {
+		reason := "consent_denied"
+		if other.BlacklistReason != nil {
+			reason = *other.BlacklistReason
+		}
+		return true, reason
+	}
+	return false, ""
+}
+
+func analysisSourceSearchLimit() int { return MaxSourcesPerAnalysis + 20 }
+
+func hostOf(rawURL string) string {
+	c, err := articles.ParseAndCanonicalize(rawURL)
+	if err != nil {
+		return ""
+	}
+	return c.URL.Hostname()
+}
+
+func truncate(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+func stringPtr(s string) *string { return &s }
+
+// Ensure json import is used (payload marshaling happens in the sink).
+var _ = json.Marshal

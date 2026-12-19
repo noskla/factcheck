@@ -1,0 +1,747 @@
+// Package tests holds integration tests that run against a real PostgreSQL
+// instance (disposable) with fake providers. No test contacts real articles
+// or external providers.
+//
+// Run with:
+//
+//	FACTCHECK_TEST_DATABASE_URL=postgres://factcheck:factcheck@localhost:5432/factcheck_test?sslmode=disable \
+//	  go test ./tests/ -run Integration -v
+package tests
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"factcheck/internal/analysis"
+	"factcheck/internal/fetcher"
+	"factcheck/internal/llm"
+	"factcheck/internal/queue"
+	"factcheck/internal/reputation"
+	"factcheck/internal/search"
+	"factcheck/internal/storage"
+	ws "factcheck/internal/websocket"
+)
+
+// --- Test harness ---
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (f *fakeClock) Now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.now
+}
+
+func (f *fakeClock) Advance(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.now = f.now.Add(d)
+}
+
+func (f *fakeClock) Set(t time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.now = t
+}
+
+// fakeFetcher is a programmable PageFetcher. It counts calls per URL and
+// returns programmed documents or errors. No network is contacted.
+type fakeFetcher struct {
+	mu      sync.Mutex
+	docs    map[string]*fetcher.Document
+	errs    map[string]error
+	calls   map[string]int
+	blocked map[string]bool
+}
+
+func newFakeFetcher() *fakeFetcher {
+	return &fakeFetcher{
+		docs:    map[string]*fetcher.Document{},
+		errs:    map[string]error{},
+		calls:   map[string]int{},
+		blocked: map[string]bool{},
+	}
+}
+
+func (f *fakeFetcher) setDoc(url string, status int, contentType, body string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.docs[url] = &fetcher.Document{
+		URL: url, StatusCode: status, ContentType: contentType,
+		Body: []byte(body), Header: map[string][]string{},
+	}
+}
+
+func (f *fakeFetcher) setErr(url string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.errs[url] = err
+}
+
+func (f *fakeFetcher) callCount(url string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[url]
+}
+
+func (f *fakeFetcher) totalCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		n += c
+	}
+	return n
+}
+
+func (f *fakeFetcher) FetchGET(ctx context.Context, rawURL string) (*fetcher.Document, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls[rawURL]++
+	if f.blocked[rawURL] {
+		return nil, fetcher.ErrBlockedHost
+	}
+	if err, ok := f.errs[rawURL]; ok {
+		return nil, err
+	}
+	if doc, ok := f.docs[rawURL]; ok {
+		return doc, nil
+	}
+	return nil, fmt.Errorf("no fixture for %s", rawURL)
+}
+
+// countingSearch wraps search.FakeProvider with call counting.
+type harness struct {
+	t          *testing.T
+	db         *sql.DB
+	clock      *fakeClock
+	fetcher    *fakeFetcher
+	reputation *reputation.FakeLookup
+	publisher  *reputation.FakePublisher
+	search     *search.FakeProvider
+	llm        *llm.FakeProvider
+	service    *analysis.Service
+	pipeline   *analysis.Pipeline
+	queue      *queue.Queue
+	hub        *ws.Hub
+}
+
+const articleBody = `<html><head><title>Real News</title></head><body><article>` +
+	"This is a real article with substantial content about current events and verified facts. " +
+	"It contains enough text to be classified as a genuine article for testing purposes. " +
+	"Additional sentences ensure the extraction passes the minimum length threshold easily." +
+	`</article></body></html>`
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	databaseURL := os.Getenv("FACTCHECK_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		databaseURL = "postgres://factcheck:factcheck@localhost:5432/factcheck_test?sslmode=disable"
+	}
+	ctx := context.Background()
+	db, err := storage.Open(ctx, databaseURL)
+	if err != nil {
+		t.Skipf("test database unavailable: %v", err)
+	}
+	// Fresh schema per test run: drop and re-migrate.
+	for _, tbl := range []string{"analysis_events", "analysis_sources", "url_rejections", "analyses", "articles", "domain_policy_history", "domains", "schema_migrations"} {
+		if _, err := db.ExecContext(ctx, `DROP TABLE IF EXISTS `+tbl+` CASCADE`); err != nil {
+			t.Fatalf("drop %s: %v", tbl, err)
+		}
+	}
+	if err := storage.Migrate(ctx, db, "../migrations"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	clock := &fakeClock{now: time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)}
+	f := newFakeFetcher()
+	rep := &reputation.FakeLookup{}
+	pub := &reputation.FakePublisher{}
+	searchProvider := &search.FakeProvider{Count: 3}
+	llmProvider := &llm.FakeProvider{Mode: "ok"}
+	tickets := ws.NewTicketStore(ws.TicketTTL)
+	hub := ws.NewHub(db)
+
+	h := &harness{
+		t: t, db: db, clock: clock, fetcher: f,
+		reputation: rep, publisher: pub, search: searchProvider, llm: llmProvider,
+		service: analysis.NewService(db, clock, tickets),
+		queue:   queue.New(db),
+		hub:     hub,
+	}
+	h.pipeline = &analysis.Pipeline{
+		DB: db, Fetcher: f, Reputation: rep, Publisher: pub,
+		Search: searchProvider, LLM: llmProvider, Clock: clock,
+		MaxLLMAttempts: 3,
+	}
+	return h
+}
+
+// runNextJob claims and runs one queued job through the pipeline.
+func (h *harness) runNextJob(ctx context.Context) *storage.Analysis {
+	h.t.Helper()
+	a, err := h.queue.Claim(ctx, h.clock.Now())
+	if errors.Is(err, queue.ErrEmpty) {
+		h.t.Fatal("no queued job to run")
+	}
+	if err != nil {
+		h.t.Fatalf("claim: %v", err)
+	}
+	if err := h.pipeline.Run(ctx, a, h.hub); err != nil {
+		h.t.Logf("pipeline returned error (may be expected): %v", err)
+	}
+	updated, err := storage.GetAnalysis(ctx, h.db, a.ID)
+	if err != nil {
+		h.t.Fatalf("reload analysis: %v", err)
+	}
+	return updated
+}
+
+func (h *harness) submit(ctx context.Context, url string) (*analysis.SubmitResponse, int) {
+	h.t.Helper()
+	resp, code, err := h.service.Submit(ctx, url, "test-subscriber")
+	if err != nil && code != 425 {
+		h.t.Fatalf("submit %s: code=%d err=%v", url, code, err)
+	}
+	return resp, code
+}
+
+// --- Tests ---
+
+func TestIntegration_MigrateApplies(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	// Migrations applied: verify key tables and constraints exist.
+	for _, tbl := range []string{"domains", "articles", "analyses", "url_rejections", "analysis_sources", "analysis_events"} {
+		var exists bool
+		err := h.db.QueryRowContext(ctx,
+			`SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = $1)`, tbl).Scan(&exists)
+		if err != nil || !exists {
+			t.Fatalf("table %s missing (err=%v)", tbl, err)
+		}
+	}
+	// Partial unique index: one active job per URL hash.
+	var idx bool
+	err := h.db.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM pg_indexes WHERE indexname = 'analyses_one_active_per_url')`).Scan(&idx)
+	if err != nil || !idx {
+		t.Fatal("partial unique index analyses_one_active_per_url missing")
+	}
+}
+
+func TestIntegration_SubmitQueueRunSucceedThenCacheHit(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/1"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	for i := 0; i < 3; i++ {
+		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
+	}
+
+	// First submission: queued, 202.
+	resp, code := h.submit(ctx, url)
+	if code != 202 || resp.Status != "queued" {
+		t.Fatalf("first submit: code=%d status=%q, want 202 queued", code, resp.Status)
+	}
+	if resp.Ticket == "" {
+		t.Fatal("expected a scoped WebSocket ticket")
+	}
+
+	// Worker runs the job.
+	done := h.runNextJob(ctx)
+	if done.Status != "succeeded" {
+		t.Fatalf("analysis status = %q, want succeeded", done.Status)
+	}
+	if done.ScannedAt == nil {
+		t.Fatal("scanned_at must be set")
+	}
+	// Minute precision.
+	if done.ScannedAt.Second() != 0 || done.ScannedAt.Nanosecond() != 0 {
+		t.Fatalf("scanned_at not truncated to minute: %v", done.ScannedAt)
+	}
+	if done.Category == nil || *done.Category == "" {
+		t.Fatal("category must be set on success")
+	}
+	if done.MisinformationLevel == nil || done.ManipulationLevel == nil {
+		t.Fatal("scores must be set on success")
+	}
+
+	// Record provider call counts after the real run.
+	fetchCalls := h.fetcher.totalCalls()
+	llmCalls := h.llm.Calls
+	repCalls := h.reputation.Calls
+	searchCalls := h.search.Calls
+
+	// Second submission: cached success, 200, ZERO external calls.
+	resp2, code2 := h.submit(ctx, url)
+	if code2 != 200 || resp2.Status != "cached_success" {
+		t.Fatalf("second submit: code=%d status=%q, want 200 cached_success", code2, resp2.Status)
+	}
+	if resp2.ScannedAt == nil || *resp2.ScannedAt != done.ScannedAt.Format(time.RFC3339) {
+		t.Fatalf("cached result must show the ORIGINAL scan time: got %v want %v",
+			resp2.ScannedAt, done.ScannedAt.Format(time.RFC3339))
+	}
+	if resp2.RescanAvailableAt == "" {
+		t.Fatal("cached response must include rescan_available_at")
+	}
+	wantAvailable := analysis.RescanAvailableAt(*done.ScannedAt).Format(time.RFC3339)
+	if resp2.RescanAvailableAt != wantAvailable {
+		t.Fatalf("rescan_available_at = %q, want %q", resp2.RescanAvailableAt, wantAvailable)
+	}
+	if h.fetcher.totalCalls() != fetchCalls {
+		t.Fatal("cache hit performed target fetches")
+	}
+	if h.llm.Calls != llmCalls {
+		t.Fatal("cache hit called Mistral")
+	}
+	if h.reputation.Calls != repCalls {
+		t.Fatal("cache hit called urlscan.io")
+	}
+	if h.search.Calls != searchCalls {
+		t.Fatal("cache hit called Staan.AI")
+	}
+	if len(resp2.Sources) == 0 {
+		t.Fatal("cached success must include evidence sources")
+	}
+}
+
+func TestIntegration_RejectionNegativeCache(t *testing.T) {
+	fixtures := []struct {
+		name   string
+		url    string
+		status int
+		body   string
+		reason string
+	}{
+		{"paywall", "https://paywall.example.com/a", 200, `<html><body>subscription required: paywall</body></html>`, analysis.ReasonPaywall},
+		{"unavailable", "https://down.example.com/a", 404, `not found`, analysis.ReasonUnavailable},
+		{"unprocessable", "https://empty.example.com/a", 200, ``, analysis.ReasonUnprocessable},
+		{"not_an_article", "https://login.example.com/a", 200, `<html><head><title>Login</title></head><body>` + strings.Repeat("sign in ", 40) + `</body></html>`, analysis.ReasonNotAnArticle},
+	}
+	for _, fx := range fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := context.Background()
+			h.fetcher.setDoc(fx.url, fx.status, "text/html", fx.body)
+
+			resp, code := h.submit(ctx, fx.url)
+			if code != 202 {
+				t.Fatalf("submit: code=%d, want 202", code)
+			}
+			done := h.runNextJob(ctx)
+			if done.Status != "rejected" {
+				t.Fatalf("status = %q, want rejected", done.Status)
+			}
+			if done.RejectionReason == nil || *done.RejectionReason != fx.reason {
+				t.Fatalf("reason = %v, want %q", done.RejectionReason, fx.reason)
+			}
+			// Rejected attempts must not carry scores.
+			if done.Category != nil || done.MisinformationLevel != nil ||
+				done.ManipulationLevel != nil || done.BiasValue != nil {
+				t.Fatal("rejected analysis must not have category or scores")
+			}
+			if done.AttemptedAt == nil || done.AttemptedAt.Second() != 0 {
+				t.Fatalf("attempted_at must be minute-precision: %v", done.AttemptedAt)
+			}
+			// Mistral must never be called for rejected pages.
+			if h.llm.Calls != 0 {
+				t.Fatal("Mistral called for a rejected page")
+			}
+
+			// Negative cache: resubmission returns the stored rejection with
+			// zero target, search, reputation, and Mistral calls.
+			fetchCalls := h.fetcher.totalCalls()
+			repCalls := h.reputation.Calls
+			searchCalls := h.search.Calls
+			resp2, code2 := h.submit(ctx, fx.url)
+			if code2 != 200 || resp2.Status != "cached_rejection" {
+				t.Fatalf("resubmit: code=%d status=%q, want 200 cached_rejection", code2, resp2.Status)
+			}
+			if resp2.RejectionReason == nil || *resp2.RejectionReason != fx.reason {
+				t.Fatalf("cached reason = %v, want %q", resp2.RejectionReason, fx.reason)
+			}
+			if resp2.AttemptedAt == nil || *resp2.AttemptedAt != done.AttemptedAt.Format(time.RFC3339) {
+				t.Fatal("cached rejection must show the original attempt time")
+			}
+			if resp2.RescanAvailableAt == "" {
+				t.Fatal("cached rejection must include rescan_available_at")
+			}
+			if h.fetcher.totalCalls() != fetchCalls || h.reputation.Calls != repCalls ||
+				h.search.Calls != searchCalls || h.llm.Calls != 0 {
+				t.Fatal("negative-cache hit performed external calls")
+			}
+			_ = resp
+		})
+	}
+}
+
+func TestIntegration_InfrastructureFailureNotNegativeCached(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/2"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	h.llm.Mode = "malformed" // provider keeps returning garbage
+
+	resp, code := h.submit(ctx, url)
+	if code != 202 {
+		t.Fatalf("submit: code=%d", code)
+	}
+	done := h.runNextJob(ctx)
+	if done.Status != "failed" {
+		t.Fatalf("status = %q, want failed (infrastructure, not URL rejection)", done.Status)
+	}
+
+	// No negative-cache entry may exist for infrastructure failures.
+	if _, err := storage.GetActiveRejectionByHash(ctx, h.db, done.CanonicalURLHash); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatal("infrastructure failure must not create a negative-cache entry")
+	}
+
+	// Resubmission re-enqueues (may be retried), it does not return a rejection.
+	h.llm.Mode = "ok"
+	resp2, code2 := h.submit(ctx, url)
+	if code2 != 202 {
+		t.Fatalf("resubmit after failure: code=%d status=%q, want 202 re-enqueued", code2, resp2.Status)
+	}
+	_ = resp
+}
+
+func TestIntegration_RescanCooldownEnforcement(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/3"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	for i := 0; i < 3; i++ {
+		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
+	}
+
+	resp, _ := h.submit(ctx, url)
+	done := h.runNextJob(ctx)
+	if done.Status != "succeeded" {
+		t.Fatalf("status = %q", done.Status)
+	}
+	analysisID := resp.AnalysisID
+	availableAt := analysis.RescanAvailableAt(*done.ScannedAt)
+
+	// 1. Rescan immediately before the boundary: rejected, zero external calls.
+	h.clock.Set(availableAt.Add(-time.Nanosecond))
+	fetchCalls := h.fetcher.totalCalls()
+	llmCalls := h.llm.Calls
+	respEarly, codeEarly, errEarly := h.service.Reanalyze(ctx, analysisID, "sub")
+	if codeEarly != 425 {
+		t.Fatalf("early rescan: code=%d, want 425 (err=%v)", codeEarly, errEarly)
+	}
+	if respEarly == nil || respEarly.RescanAvailableAt != availableAt.Format(time.RFC3339) {
+		t.Fatalf("early rescan must return rescan_available_at=%v, got %+v", availableAt, respEarly)
+	}
+	if h.fetcher.totalCalls() != fetchCalls || h.llm.Calls != llmCalls {
+		t.Fatal("early rescan performed external calls")
+	}
+
+	// 2. Ordinary resubmission before AND after cooldown returns the cache and
+	// never resets the timer or starts an automatic scan.
+	h.clock.Set(availableAt.Add(24 * time.Hour)) // well past cooldown
+	respCached, codeCached := h.submit(ctx, url)
+	if codeCached != 200 || respCached.Status != "cached_success" {
+		t.Fatalf("ordinary resubmission after cooldown: code=%d status=%q, want cached_success (no automatic scan)", codeCached, respCached.Status)
+	}
+	if h.fetcher.totalCalls() != fetchCalls {
+		t.Fatal("ordinary resubmission after cooldown triggered a scan")
+	}
+
+	// 3. Rescan exactly at the boundary: accepted, enqueues exactly one job.
+	h.clock.Set(availableAt)
+	respAt, codeAt, errAt := h.service.Reanalyze(ctx, analysisID, "sub")
+	if errAt != nil || codeAt != 202 {
+		t.Fatalf("boundary rescan: code=%d err=%v, want 202", codeAt, errAt)
+	}
+	if respAt.AnalysisID == analysisID {
+		t.Fatal("rescan must create a NEW analysis, not reuse the old one")
+	}
+
+	// 4. Repeated clicks attach to the same job (deduplication).
+	respAgain, codeAgain, _ := h.service.Reanalyze(ctx, analysisID, "sub2")
+	if codeAgain != 202 || respAgain.AnalysisID != respAt.AnalysisID {
+		t.Fatalf("repeated rescan click must attach to the same job: %q vs %q", respAgain.AnalysisID, respAt.AnalysisID)
+	}
+
+	// 5. Run the rescan: new scan timestamp, new cooldown, history preserved.
+	h.clock.Set(availableAt.Add(time.Hour))
+	done2 := h.runNextJob(ctx)
+	if done2.Status != "succeeded" {
+		t.Fatalf("rescan status = %q", done2.Status)
+	}
+	if done2.RescanOf == nil || *done2.RescanOf != analysisID {
+		t.Fatal("rescan must link to the earlier attempt (rescan_of)")
+	}
+	if !done2.ScannedAt.After(*done.ScannedAt) {
+		t.Fatal("new scan must have a later scanned_at")
+	}
+	// Old analysis row preserved.
+	old, err := storage.GetAnalysis(ctx, h.db, analysisID)
+	if err != nil || old.Status != "succeeded" {
+		t.Fatal("earlier scan must be preserved as history")
+	}
+}
+
+func TestIntegration_RescanSupersedesRejectionPreservingHistory(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://paywall.example.com/article/9"
+	h.fetcher.setDoc(url, 200, "text/html", `<html><body>paywall: subscription required</body></html>`)
+
+	resp, _ := h.submit(ctx, url)
+	done := h.runNextJob(ctx)
+	if done.Status != "rejected" {
+		t.Fatalf("status = %q, want rejected", done.Status)
+	}
+	availableAt := analysis.RescanAvailableAt(*done.AttemptedAt)
+
+	// Before cooldown: rescan rejected.
+	h.clock.Set(availableAt.Add(-time.Minute))
+	if _, code, _ := h.service.Reanalyze(ctx, resp.AnalysisID, "sub"); code != 425 {
+		t.Fatalf("early rescan of rejection: code=%d, want 425", code)
+	}
+
+	// At cooldown: eligible. The page now loads fine (paywall removed).
+	h.clock.Set(availableAt)
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	for i := 0; i < 3; i++ {
+		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
+	}
+	_, code2, err2 := h.service.Reanalyze(ctx, resp.AnalysisID, "sub")
+	if err2 != nil || code2 != 202 {
+		t.Fatalf("eligible rescan: code=%d err=%v", code2, err2)
+	}
+
+	// The old rejection is superseded but preserved.
+	var supersededAt *time.Time
+	err := h.db.QueryRowContext(ctx,
+		`SELECT superseded_at FROM url_rejections WHERE analysis_id = $1`, resp.AnalysisID).Scan(&supersededAt)
+	if err != nil {
+		t.Fatalf("rejection history row must be preserved: %v", err)
+	}
+	if supersededAt == nil {
+		t.Fatal("old rejection must be marked superseded, not deleted")
+	}
+
+	done2 := h.runNextJob(ctx)
+	if done2.Status != "succeeded" {
+		t.Fatalf("rescan status = %q, want succeeded", done2.Status)
+	}
+	// New success starts a new cooldown.
+	if got := analysis.RescanAvailableAt(*done2.ScannedAt); !got.After(availableAt) {
+		t.Fatal("new success must start a new 14-day cooldown")
+	}
+}
+
+func TestIntegration_ConcurrentSubmissionsOneJob(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/concurrent"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+
+	const n = 8
+	ids := make([]string, n)
+	codes := make([]int, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			resp, code, err := h.service.Submit(ctx, url, fmt.Sprintf("sub-%d", i))
+			if err != nil {
+				t.Errorf("submit %d: %v", i, err)
+				return
+			}
+			ids[i] = resp.AnalysisID
+			codes[i] = code
+		}(i)
+	}
+	wg.Wait()
+
+	first := ids[0]
+	for i := 1; i < n; i++ {
+		if ids[i] != first {
+			t.Fatalf("concurrent submissions created multiple jobs: %q vs %q", ids[i], first)
+		}
+	}
+	for i, c := range codes {
+		if c != 202 {
+			t.Fatalf("submission %d: code=%d, want 202", i, c)
+		}
+	}
+	// Exactly one queued row for the URL hash.
+	var count int
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM analyses WHERE status IN ('queued','running')`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("active jobs = %d, want exactly 1", count)
+	}
+}
+
+func TestIntegration_DeniedDomainZeroCalls(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/denied"
+
+	// Pre-deny the domain (consent refusal recorded earlier).
+	domain, err := storage.GetOrCreateDomain(ctx, h.db, "news.example.com", "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SetDomainConsent(ctx, h.db, domain.ID, "denied", "robots_refusal", 1); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, code := h.submit(ctx, url)
+	if code != 200 || resp.Status != "blocked" {
+		t.Fatalf("denied domain submit: code=%d status=%q, want 200 blocked", code, resp.Status)
+	}
+	if h.fetcher.totalCalls() != 0 || h.llm.Calls != 0 || h.reputation.Calls != 0 || h.search.Calls != 0 {
+		t.Fatal("denied domain triggered external calls")
+	}
+}
+
+func TestIntegration_ReputationUnknownFailsClosed(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://unknown-host.example.com/a"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	h.reputation.ForceVerdict = reputation.VerdictUnknown
+
+	resp, _ := h.submit(ctx, url)
+	done := h.runNextJob(ctx)
+	if done.Status != "blocked" {
+		t.Fatalf("unknown reputation must fail closed: status=%q, want blocked", done.Status)
+	}
+	if h.fetcher.totalCalls() != 0 {
+		t.Fatal("unknown reputation must block before any target fetch")
+	}
+	if h.llm.Calls != 0 {
+		t.Fatal("blocked analysis must not call Mistral")
+	}
+	_ = resp
+}
+
+func TestIntegration_SourceCapEnforcedInPipeline(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/cap"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	// Program 150 evidence sources; only 99 fetches allowed (article is source 1).
+	h.search.Count = 150
+	for i := 0; i < 150; i++ {
+		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
+	}
+
+	resp, _ := h.submit(ctx, url)
+	done := h.runNextJob(ctx)
+	if done.Status != "succeeded" {
+		t.Fatalf("status = %q", done.Status)
+	}
+
+	// Sources stored for the analysis must not exceed the cap.
+	sources, err := storage.GetSourcesByAnalysis(ctx, h.db, done.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) > analysis.MaxSourcesPerAnalysis {
+		t.Fatalf("stored sources = %d, exceeds cap %d", len(sources), analysis.MaxSourcesPerAnalysis)
+	}
+	// Source 101 (evidence-99, since article is position 0) must never be fetched.
+	if c := h.fetcher.callCount("https://evidence-99.example.org/article/99"); c != 0 {
+		t.Fatalf("source beyond the cap was fetched %d times", c)
+	}
+	// The evidence bundle sent to Mistral must respect the cap too.
+	if n := len(h.llm.LastBundle.Sources); n > analysis.MaxSourcesPerAnalysis-1 {
+		t.Fatalf("bundle sources = %d, exceeds cap minus article", n)
+	}
+	_ = resp
+}
+
+func TestIntegration_WorkerRestartRecoversStaleJob(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/restart"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+
+	resp, _ := h.submit(ctx, url)
+	// Claim but never finish (simulated crash).
+	a, err := h.queue.Claim(ctx, h.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.ID != resp.AnalysisID {
+		t.Fatal("claimed wrong job")
+	}
+
+	// Worker restarts after the lease expires: job is requeued, not lost.
+	h.clock.Advance(queue.LeaseDuration + time.Minute)
+	n, err := h.queue.RecoverStale(ctx, h.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("recovered = %d, want 1", n)
+	}
+	done := h.runNextJob(ctx)
+	if done.Status != "succeeded" {
+		t.Fatalf("recovered job status = %q", done.Status)
+	}
+	if done.ID != resp.AnalysisID {
+		t.Fatal("recovered job must be the same analysis, not a duplicate")
+	}
+}
+
+func TestIntegration_EventsSequenced(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://news.example.com/article/events"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	for i := 0; i < 3; i++ {
+		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
+	}
+
+	resp, _ := h.submit(ctx, url)
+	h.runNextJob(ctx)
+
+	events, err := storage.GetEventsAfter(ctx, h.db, resp.AnalysisID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 {
+		t.Fatal("expected progress events")
+	}
+	for i, e := range events {
+		if e.Sequence != i+1 {
+			t.Fatalf("event sequence not monotonic: event %d has sequence %d", i, e.Sequence)
+		}
+	}
+	last := events[len(events)-1]
+	if !strings.Contains(string(last.Payload), "completed") && last.EventType != "progress" {
+		t.Logf("last event: type=%s payload=%s", last.EventType, last.Payload)
+	}
+	// Reconnect snapshot: events after sequence N.
+	later, err := storage.GetEventsAfter(ctx, h.db, resp.AnalysisID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range later {
+		if e.Sequence <= 2 {
+			t.Fatal("snapshot must only return events after the given sequence")
+		}
+	}
+}
