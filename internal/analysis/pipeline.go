@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
+	neturl "net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -505,16 +507,60 @@ const (
 	maxSourceRunesForModel  = 1500
 )
 
-// buildSearchQuery builds a topic-focused search query from the article title
-// and its leading content, rather than the raw first bytes of the page (which
-// are usually navigation boilerplate).
+// Search-query budgets. Staan.AI (which wraps Qwant) rejects over-long queries
+// with HTTP 400; against the live API we observed rejections once the
+// URL-encoded query grew past roughly 420 bytes. Keep a wide safety margin so
+// ordinary articles never trip the limit.
+const (
+	maxQueryEncodedBytes = 256
+	maxQueryWords        = 32
+)
+
+// normalizeQueryText decodes HTML entities (e.g. &#x22; -> "), strips invalid
+// UTF-8 and null bytes, and collapses all whitespace so the query is clean.
+func normalizeQueryText(s string) string {
+	s = html.UnescapeString(s)
+	s = sanitizeText(s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// buildSearchQuery builds a short, topic-focused search query from the article
+// title (the strongest topic signal) plus a bounded leading excerpt, rather
+// than the raw first bytes of the page (which are usually navigation
+// boilerplate). The result is truncated at a word boundary to fit both an
+// encoded-byte budget and a word budget, so it stays within what the search
+// provider accepts and never cuts a word in half.
 func buildSearchQuery(title, text string) string {
-	title = strings.TrimSpace(title)
-	// Lead with the title (strongest topic signal), then a bounded content
-	// excerpt for context.
-	lead := truncate(text, 300)
-	q := strings.TrimSpace(title + " " + lead)
-	return truncate(q, 500)
+	title = normalizeQueryText(title)
+	excerpt := normalizeQueryText(text)
+	// Bound the excerpt before splitting; the query never uses this much anyway.
+	if len(excerpt) > 2000 {
+		excerpt = excerpt[:2000]
+	}
+	combined := strings.TrimSpace(title + " " + excerpt)
+	if combined == "" {
+		return ""
+	}
+	var b strings.Builder
+	words := 0
+	for _, w := range strings.Fields(combined) {
+		if words >= maxQueryWords {
+			break
+		}
+		candidate := w
+		if b.Len() > 0 {
+			candidate = b.String() + " " + w
+		}
+		if len(neturl.QueryEscape(candidate)) > maxQueryEncodedBytes {
+			break
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(w)
+		words++
+	}
+	return b.String()
 }
 
 func hostOf(rawURL string) string {
