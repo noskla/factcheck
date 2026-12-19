@@ -143,9 +143,9 @@ func (s *Service) GetAnalysis(ctx context.Context, id string) (*SubmitResponse, 
 		resp.ManipulationLevel = a.ManipulationLevel
 		resp.BiasValue = a.BiasValue
 		if a.ScannedAt != nil {
-			v := a.ScannedAt.Format(time.RFC3339)
+			v := FormatRFC3339UTC(*a.ScannedAt)
 			resp.ScannedAt = &v
-			resp.RescanAvailableAt = RescanAvailableAt(*a.ScannedAt).Format(time.RFC3339)
+			resp.RescanAvailableAt = FormatRFC3339UTC(RescanAvailableAt(*a.ScannedAt))
 		}
 		sources, _ := storage.GetSourcesByAnalysis(ctx, s.DB, a.ID)
 		for _, src := range sources {
@@ -162,9 +162,9 @@ func (s *Service) GetAnalysis(ctx context.Context, id string) (*SubmitResponse, 
 		resp.RejectionReason = a.RejectionReason
 		resp.RejectionMessage = a.RejectionMessage
 		if a.AttemptedAt != nil {
-			v := a.AttemptedAt.Format(time.RFC3339)
+			v := FormatRFC3339UTC(*a.AttemptedAt)
 			resp.AttemptedAt = &v
-			resp.RescanAvailableAt = RescanAvailableAt(*a.AttemptedAt).Format(time.RFC3339)
+			resp.RescanAvailableAt = FormatRFC3339UTC(RescanAvailableAt(*a.AttemptedAt))
 		}
 	}
 	return resp, 200, nil
@@ -204,8 +204,8 @@ func (s *Service) Reanalyze(ctx context.Context, id, subscriber string) (*Submit
 		return &SubmitResponse{
 			Status:            "rescan_not_available",
 			AnalysisID:        a.ID,
-			RescanAvailableAt: availableAt.Format(time.RFC3339),
-		}, 425, fmt.Errorf("rescan not available until %s", availableAt.Format(time.RFC3339))
+			RescanAvailableAt: FormatRFC3339UTC(availableAt),
+		}, 425, fmt.Errorf("rescan not available until %s", FormatRFC3339UTC(availableAt))
 	}
 
 	// Domain-block checks: a security or consent block cannot be overridden.
@@ -306,9 +306,9 @@ func (s *Service) cachedSuccessResponse(ctx context.Context, a *storage.Analysis
 		RescanCooldownHours: int(UserRescanCooldown.Hours()),
 	}
 	if a.ScannedAt != nil {
-		v := a.ScannedAt.Format(time.RFC3339)
+		v := FormatRFC3339UTC(*a.ScannedAt)
 		resp.ScannedAt = &v
-		resp.RescanAvailableAt = RescanAvailableAt(*a.ScannedAt).Format(time.RFC3339)
+		resp.RescanAvailableAt = FormatRFC3339UTC(RescanAvailableAt(*a.ScannedAt))
 	}
 	sources, _ := storage.GetSourcesByAnalysis(ctx, s.DB, a.ID)
 	for _, src := range sources {
@@ -329,14 +329,14 @@ func (s *Service) cachedSuccessResponse(ctx context.Context, a *storage.Analysis
 }
 
 func (s *Service) cachedRejectionResponse(r *storage.URLRejection) *SubmitResponse {
-	attempted := r.AttemptedAt.Format(time.RFC3339)
+	attempted := FormatRFC3339UTC(r.AttemptedAt)
 	return &SubmitResponse{
 		Status:              "cached_rejection",
 		AnalysisID:          r.AnalysisID,
 		RejectionReason:     &r.ReasonCode,
 		RejectionMessage:    &r.SafeMessage,
 		AttemptedAt:         &attempted,
-		RescanAvailableAt:   RescanAvailableAt(r.AttemptedAt).Format(time.RFC3339),
+		RescanAvailableAt:   FormatRFC3339UTC(RescanAvailableAt(r.AttemptedAt)),
 		SourceLimit:         MaxSourcesPerAnalysis,
 		RescanCooldownHours: int(UserRescanCooldown.Hours()),
 	}

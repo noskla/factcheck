@@ -1,0 +1,99 @@
+# factcheck
+
+Evidence-based article assessment with traceable sources. Paste an article
+URL; the system verifies it is safe and permitted to access, gathers evidence,
+and produces a structured assessment via Mistral AI. It does not claim to
+discover absolute truth — results are interpretive metadata with sources,
+conflicting evidence, and uncertainty.
+
+This repository implements the **core vertical slice** of `docs/PLAN.md`:
+submit → canonicalize → cache lookup → persistent queue → single worker →
+classification → evidence → validated Mistral result → cache, plus the
+14-day user-initiated rescan cooldown and negative caching of rejections.
+
+## Stack
+
+- **Backend:** Go (modular monolith, `cmd/api` + `cmd/worker`)
+- **Database:** PostgreSQL 16 (versioned migrations in `migrations/`)
+- **Frontend:** React + TypeScript (Vite) in `web/`
+- **Progress:** WebSocket with scoped single-use tickets and sequenced events
+- **Providers:** replaceable Go interfaces; deterministic fakes by default
+  (Mistral, Staan.AI search, urlscan.io reputation, publisher leaning)
+
+## Quick start
+
+Requirements: Go 1.23+, Node 20+, Docker (for PostgreSQL).
+
+```bash
+# 1. Database
+docker run -d --name factcheck-db \
+  -e POSTGRES_USER=factcheck -e POSTGRES_PASSWORD=factcheck \
+  -e POSTGRES_DB=factcheck -p 5432:5432 postgres:16
+
+# 2. Backend (two terminals; migrations run automatically on startup)
+export DATABASE_URL="postgres://factcheck:factcheck@localhost:5432/factcheck?sslmode=disable"
+go run ./cmd/api       # http://localhost:8080
+go run ./cmd/worker    # single worker, fake providers by default
+
+# 3. Frontend
+cd web && npm ci && npm run dev   # http://localhost:5173 (proxies /api and /ws)
+```
+
+The worker defaults to `PROVIDERS=fake`: deterministic local providers, no API
+keys needed. The SSRF-safe fetcher is real — submitted URLs are actually
+fetched after passing public-IP, scheme, and blocklist checks.
+
+## Verification
+
+```bash
+# Go: format, vet, unit tests, integration tests (needs test database)
+go fmt ./... && go vet ./... && go build ./...
+go test ./internal/...
+FACTCHECK_TEST_DATABASE_URL="postgres://factcheck:factcheck@localhost:5432/factcheck_test?sslmode=disable" \
+  go test ./tests/ -v
+# Race detector (needs a C compiler; runs in CI):
+CGO_ENABLED=1 go test -race ./...
+
+# Frontend
+cd web
+npm run typecheck && npm run test:run && npm run build
+```
+
+## API
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/analyses` | Validate + canonicalize; return cached success/rejection, attach to active work, or enqueue (`200` cache, `202` queued) |
+| `GET /api/analyses/{id}` | Authorized snapshot: progress, final result, or stored rejection |
+| `POST /api/analyses/{id}/reanalyze` | User-requested rescan, only at/after server-computed `rescan_available_at` (`425` early, zero external calls) |
+| `POST /api/analyses/{id}/ws-ticket` | Short-lived single-use scoped WebSocket ticket |
+| `GET /ws?ticket=…` | WebSocket progress (snapshot + sequenced live events) |
+| `GET /healthz` / `GET /readyz` | Liveness / readiness (DB) probes |
+
+Every cached response includes `rescan_available_at` (server-computed as
+`scanned_at`/`attempted_at` + 14 days). Successful responses include
+`scanned_at` (UTC, minute precision); rejections include `status: rejected`,
+a reason code, safe message, and `attempted_at` — never fabricated scores.
+
+## Key guarantees (tested)
+
+- Cache hits (success and negative) perform **zero** target, search,
+  reputation, and Mistral requests.
+- Paywall / unavailable / unprocessable / non-article URLs persist a terminal
+  rejection; ordinary resubmission returns it without rescanning.
+- Infrastructure failures are `failed`, never negative-cached.
+- One active job per canonical URL (database partial unique index +
+  transactional claiming with `FOR UPDATE SKIP LOCKED`).
+- The 100-source cap is enforced in Go before fetching or sending source 101.
+- Mistral output is strictly validated (unknown fields rejected, ranges and
+  enums checked) with bounded retries; malformed output is never persisted.
+- Rescan cooldown is enforced server-side with an injectable clock; early or
+  tampered requests are rejected with `rescan_available_at`.
+- SSRF: every DNS answer validated, address pinned during connect, redirects
+  revalidated, non-public ranges (incl. cloud metadata) blocked.
+
+## Project layout
+
+See `AGENTS.md` for the repository map and engineering rules, and
+`docs/PLAN.md` for the full product specification. Architecture decisions are
+recorded in `docs/adr/`.

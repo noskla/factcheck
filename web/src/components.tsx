@@ -1,0 +1,276 @@
+// Presentational components. Untrusted values are rendered as text only;
+// dangerouslySetInnerHTML is never used.
+
+import { useEffect, useState } from "react";
+import type { AnalysisResponse } from "./api";
+import { formatTimestamp } from "./api";
+import { content } from "./content";
+import type { State } from "./stateMachine";
+
+/** Semantic timestamp rendered to the minute with visible timezone. */
+export function Timestamp({ iso, label }: { iso: string; label: string }) {
+  return (
+    <p className="timestamp">
+      <span className="timestamp-label">{label}: </span>
+      <time dateTime={iso}>{formatTimestamp(iso)}</time>
+    </p>
+  );
+}
+
+/** URL submission form with client-side validation that does not replace
+ * backend validation. */
+export function UrlForm({
+  onSubmit,
+  busy,
+}: {
+  onSubmit: (url: string) => void;
+  busy: boolean;
+}) {
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = url.trim();
+    // Conservative client-side check; the backend remains authoritative.
+    if (!/^https?:\/\/\S+$/i.test(trimmed)) {
+      setError(content.invalidUrl);
+      return;
+    }
+    setError(null);
+    onSubmit(trimmed);
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="url-form" noValidate>
+      <label htmlFor="url-input">{content.formLabel}</label>
+      <div className="url-form-row">
+        <input
+          id="url-input"
+          name="url"
+          type="url"
+          inputMode="url"
+          autoComplete="url"
+          placeholder={content.formPlaceholder}
+          value={url}
+          onChange={(e) => setUrl(e.target.value)}
+          aria-describedby={error ? "url-error" : undefined}
+          aria-invalid={error ? true : undefined}
+          disabled={busy}
+          required
+        />
+        <button type="submit" disabled={busy}>
+          {busy ? content.submittingButton : content.submitButton}
+        </button>
+      </div>
+      {error && (
+        <p id="url-error" role="alert" className="field-error">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
+/** Rescan button rendered on every cached page. The backend is authoritative
+ * for eligibility: the button uses the server-provided rescan_available_at
+ * instant only to toggle its disabled display state, and the server rechecks
+ * authorization, rate limits, and cooldown on every click. */
+export function RescanButton({
+  cooldown,
+  onRescan,
+}: {
+  cooldown: { rescanAvailableAt: string; rescanning: boolean };
+  onRescan: () => void;
+}) {
+  const availableMs = new Date(cooldown.rescanAvailableAt).getTime();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Re-evaluate the display state as time passes so the button enables
+  // exactly at the boundary without a reload.
+  useEffect(() => {
+    const remaining = availableMs - nowMs;
+    if (remaining <= 0) return;
+    // Check at most once a minute; also schedule the exact boundary.
+    const delay = Math.min(remaining + 50, 60_000);
+    const t = setTimeout(() => setNowMs(Date.now()), delay);
+    return () => clearTimeout(t);
+  }, [nowMs, availableMs]);
+
+  const eligible = nowMs >= availableMs;
+  const disabled = !eligible || cooldown.rescanning;
+
+  let label: string;
+  if (cooldown.rescanning) {
+    label = content.rescanningLabel;
+  } else if (!eligible) {
+    label = `${content.rescanButtonDisabled} ${formatTimestamp(cooldown.rescanAvailableAt)}`;
+  } else {
+    label = content.rescanButton;
+  }
+
+  return (
+    <div className="rescan">
+      <button
+        type="button"
+        onClick={onRescan}
+        disabled={disabled}
+        aria-describedby="rescan-availability"
+      >
+        {label}
+      </button>
+      <p id="rescan-availability" className="rescan-availability">
+        {eligible
+          ? cooldown.rescanning
+            ? content.rescanningLabel
+            : content.rescanButton
+          : `${content.rescanAvailableAtLabel} ${formatTimestamp(cooldown.rescanAvailableAt)}`}
+      </p>
+    </div>
+  );
+}
+
+/** Subtle progress: small spinner, current phase, source count. No fabricated
+ * percentage when total work is unknown. Announced via aria-live="polite". */
+export function ProgressView({ state }: { state: State }) {
+  const phase = state.progress?.phase ?? (state.phase === "queued" ? "validating" : undefined);
+  const phaseLabel = phase ? content.phaseLabels[phase] ?? phase : content.progressLabel;
+  const completed = state.progress?.completed_sources;
+  const limit = state.progress?.source_limit ?? state.result?.source_limit;
+  const host = state.progress?.current_source?.host;
+
+  return (
+    <section aria-live="polite" aria-label={content.progressLabel} className="progress">
+      <span className="spinner" aria-hidden="true" />
+      <span className="progress-phase">{phaseLabel}</span>
+      {typeof completed === "number" && (
+        <span className="progress-sources">
+          {" "}
+          — {completed}
+          {typeof limit === "number" ? ` / ${limit}` : ""} sources
+        </span>
+      )}
+      {host && <span className="progress-host"> ({host})</span>}
+    </section>
+  );
+}
+
+function ScoreBar({ label, value, explanation }: { label: string; value: number; explanation: string }) {
+  return (
+    <div className="score">
+      <div className="score-header">
+        <span id={`${label}-label`}>{label}</span>
+        <span className="score-value" aria-labelledby={`${label}-label`}>
+          {value}/100
+        </span>
+      </div>
+      <div
+        className="score-track"
+        role="img"
+        aria-label={`${label}: ${value} out of 100`}
+      >
+        <div className="score-fill" style={{ width: `${value}%` }} />
+      </div>
+      <p className="score-explanation">{explanation}</p>
+    </div>
+  );
+}
+
+/** Successful result: scores with explanations, original scan time, edit
+ * disclaimer, sources, and publisher reputation kept separate. */
+export function ResultView({
+  result,
+  cooldown,
+  onRescan,
+}: {
+  result: AnalysisResponse;
+  cooldown: State["cooldown"];
+  onRescan: () => void;
+}) {
+  return (
+    <section className="result" aria-label={content.scoresTitle}>
+      <h2>{content.scoresTitle}</h2>
+      {result.scanned_at && <Timestamp iso={result.scanned_at} label={content.scannedAtLabel} />}
+      <p className="disclaimer">{content.disclaimer}</p>
+      {result.content_changed && (
+        <p role="status" className="content-changed">
+          {content.contentChanged}
+        </p>
+      )}
+
+      {result.category && (
+        <p>
+          <strong>{content.categoryLabel}:</strong> {result.category}
+        </p>
+      )}
+      {typeof result.misinformation_level === "number" && (
+        <ScoreBar
+          label={content.misinformationLabel}
+          value={result.misinformation_level}
+          explanation={content.scoreExplanations.misinformation}
+        />
+      )}
+      {typeof result.manipulation_level === "number" && (
+        <ScoreBar
+          label={content.manipulationLabel}
+          value={result.manipulation_level}
+          explanation={content.scoreExplanations.manipulation}
+        />
+      )}
+      <p className="bias">
+        <strong>{content.biasLabel}:</strong>{" "}
+        {result.bias_applicable && result.bias_value !== null && result.bias_value !== undefined
+          ? content.biasLabels[String(result.bias_value)] ?? String(result.bias_value)
+          : content.biasNotApplicable}
+      </p>
+      <p className="score-explanation">{content.scoreExplanations.bias}</p>
+
+      {result.publisher_leaning && (
+        <aside className="publisher" aria-label={content.publisherReputationTitle}>
+          <h3>{content.publisherReputationTitle}</h3>
+          <p>{result.publisher_leaning}</p>
+        </aside>
+      )}
+
+      {result.sources && result.sources.length > 0 && (
+        <div className="sources">
+          <h3>{content.sourcesTitle}</h3>
+          <ol>
+            {result.sources.map((s) => (
+              <li key={s.url}>
+                <a href={s.url} rel="noopener noreferrer nofollow" target="_blank">
+                  {s.url}
+                </a>{" "}
+                <span className="source-role">[{s.role}]</span>
+                {s.excerpt && <p className="source-excerpt">{s.excerpt}</p>}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+
+      {cooldown && <RescanButton cooldown={cooldown} onRescan={onRescan} />}
+    </section>
+  );
+}
+
+/** Rejection panel: safe reason and last attempt time, no fabricated scores. */
+export function RejectionPanel({
+  result,
+  cooldown,
+  onRescan,
+}: {
+  result: AnalysisResponse;
+  cooldown: State["cooldown"];
+  onRescan: () => void;
+}) {
+  return (
+    <section className="rejection" aria-label={content.rejectionTitle}>
+      <h2>{content.rejectionTitle}</h2>
+      {result.rejection_message && <p className="rejection-message">{result.rejection_message}</p>}
+      {result.attempted_at && <Timestamp iso={result.attempted_at} label={content.attemptedAtLabel} />}
+      <p className="rejection-explain">{content.rejectionExplain}</p>
+      {cooldown && <RescanButton cooldown={cooldown} onRescan={onRescan} />}
+    </section>
+  );
+}

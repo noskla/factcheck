@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (fmt, vet, test -race, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Formatting check
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - name: go vet
+        run: go vet ./...
+      - name: Unit tests with race detector
+        run: go test -race ./internal/...
+      - name: Build
+        run: go build ./...
+
+  database:
+    name: Database (migrations + integration tests)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: factcheck
+          POSTGRES_PASSWORD: factcheck
+          POSTGRES_DB: factcheck_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Integration tests against PostgreSQL
+        env:
+          FACTCHECK_TEST_DATABASE_URL: postgres://factcheck:factcheck@localhost:5432/factcheck_test?sslmode=disable
+        run: go test -race ./tests/ -v
+
+  frontend:
+    name: Frontend (install, typecheck, lint, test, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Clean lockfile install
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm run test:run
+      - name: Production build
+        run: npm run build
+
+  security:
+    name: Security (dependency review, secret scan, SAST)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependency review
+        uses: actions/dependency-review-action@v4
+        if: github.event_name == 'pull_request'
+      - name: Secret scanning (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: CodeQL (Go + TypeScript)
+        uses: github/codeql-action/init@v3
+        with:
+          languages: go, javascript-typescript
+      - uses: github/codeql-action/analyze@v3

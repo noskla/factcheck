@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"factcheck/internal/articles"
 	"factcheck/internal/fetcher"
@@ -109,8 +110,8 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 			emit("rejected", map[string]any{
 				"reason":              te.Reason,
 				"message":             te.Message,
-				"attempted_at":        attemptedAt.Format(time.RFC3339),
-				"rescan_available_at": RescanAvailableAt(attemptedAt).Format(time.RFC3339),
+				"attempted_at":        FormatRFC3339UTC(attemptedAt),
+				"rescan_available_at": FormatRFC3339UTC(RescanAvailableAt(attemptedAt)),
 			})
 			return nil // terminal rejection is a successful pipeline outcome
 		case errors.As(err, &ie):
@@ -263,14 +264,32 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		text string
 		ok   bool
 	}
+	addSource := func(s *storage.AnalysisSource) {
+		if err := storage.AddSource(ctx, p.DB, s); err != nil {
+			logger.Warn("persist source failed", "error", err, "position", s.Position)
+		}
+	}
 	fetched := make([]fetchedSource, 0, len(selected))
 	for i, sel := range selected {
 		if i >= MaxSourcesPerAnalysis {
 			break // hard stop: source 101 is never fetched
 		}
+		// The submitted article was already fetched and classified above;
+		// reuse that document instead of fetching it a second time.
+		if sel.Hash == canon.Hash {
+			now := clock.Now()
+			addSource(&storage.AnalysisSource{
+				AnalysisID: a.ID, ArticleID: &articleID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
+				Position: sel.Position, FetchStatus: "fetched", ContentHash: &classification.ContentHash,
+				RetrievedAt: &now, UsedInDecision: true, EvidenceRole: sel.Role,
+				Excerpt: stringPtr(truncate(classification.Text, 500)),
+			})
+			fetched = append(fetched, fetchedSource{sel: sel, text: classification.Text, ok: true})
+			continue
+		}
 		sdoc, err := p.Fetcher.FetchGET(ctx, sel.URL)
 		if err != nil {
-			_ = storage.AddSource(ctx, p.DB, &storage.AnalysisSource{
+			addSource(&storage.AnalysisSource{
 				AnalysisID: a.ID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
 				Position: sel.Position, FetchStatus: "failed", EvidenceRole: sel.Role,
 			})
@@ -278,14 +297,14 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		}
 		sclass := ClassifyPage(sdoc)
 		if sclass.Reason != "" || !sclass.IsArticle {
-			_ = storage.AddSource(ctx, p.DB, &storage.AnalysisSource{
+			addSource(&storage.AnalysisSource{
 				AnalysisID: a.ID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
 				Position: sel.Position, FetchStatus: "rejected", EvidenceRole: sel.Role,
 			})
 			continue
 		}
 		now := clock.Now()
-		_ = storage.AddSource(ctx, p.DB, &storage.AnalysisSource{
+		addSource(&storage.AnalysisSource{
 			AnalysisID: a.ID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
 			Position: sel.Position, FetchStatus: "fetched", ContentHash: &sclass.ContentHash,
 			RetrievedAt: &now, UsedInDecision: true, EvidenceRole: sel.Role,
@@ -348,8 +367,8 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		return fail(&infraError{err})
 	}
 	emit("completed", map[string]any{
-		"scanned_at":          scannedAt.Format(time.RFC3339),
-		"rescan_available_at": RescanAvailableAt(scannedAt).Format(time.RFC3339),
+		"scanned_at":          FormatRFC3339UTC(scannedAt),
+		"rescan_available_at": FormatRFC3339UTC(RescanAvailableAt(scannedAt)),
 		"category":            result.Category,
 	})
 	return nil
@@ -433,12 +452,27 @@ func hostOf(rawURL string) string {
 	return c.URL.Hostname()
 }
 
+// truncate limits s to n bytes without splitting a multi-byte UTF-8 rune, and
+// strips null bytes and invalid UTF-8 that PostgreSQL TEXT would reject.
 func truncate(s string, n int) string {
+	s = sanitizeText(s)
 	s = strings.TrimSpace(s)
 	if len(s) <= n {
 		return s
 	}
-	return s[:n]
+	cut := s[:n]
+	// Back off to a rune boundary.
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut
+}
+
+// sanitizeText replaces invalid UTF-8 and removes null bytes so extracted
+// web content is safe to persist and to send to providers.
+func sanitizeText(s string) string {
+	s = strings.ToValidUTF8(s, "�")
+	return strings.ReplaceAll(s, "\x00", "")
 }
 
 func stringPtr(s string) *string { return &s }

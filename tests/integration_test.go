@@ -288,14 +288,14 @@ func TestIntegration_SubmitQueueRunSucceedThenCacheHit(t *testing.T) {
 	if code2 != 200 || resp2.Status != "cached_success" {
 		t.Fatalf("second submit: code=%d status=%q, want 200 cached_success", code2, resp2.Status)
 	}
-	if resp2.ScannedAt == nil || *resp2.ScannedAt != done.ScannedAt.Format(time.RFC3339) {
+	if resp2.ScannedAt == nil || *resp2.ScannedAt != analysis.FormatRFC3339UTC(*done.ScannedAt) {
 		t.Fatalf("cached result must show the ORIGINAL scan time: got %v want %v",
-			resp2.ScannedAt, done.ScannedAt.Format(time.RFC3339))
+			resp2.ScannedAt, analysis.FormatRFC3339UTC(*done.ScannedAt))
 	}
 	if resp2.RescanAvailableAt == "" {
 		t.Fatal("cached response must include rescan_available_at")
 	}
-	wantAvailable := analysis.RescanAvailableAt(*done.ScannedAt).Format(time.RFC3339)
+	wantAvailable := analysis.FormatRFC3339UTC(analysis.RescanAvailableAt(*done.ScannedAt))
 	if resp2.RescanAvailableAt != wantAvailable {
 		t.Fatalf("rescan_available_at = %q, want %q", resp2.RescanAvailableAt, wantAvailable)
 	}
@@ -324,7 +324,7 @@ func TestIntegration_RejectionNegativeCache(t *testing.T) {
 		body   string
 		reason string
 	}{
-		{"paywall", "https://paywall.example.com/a", 200, `<html><body>subscription required: paywall</body></html>`, analysis.ReasonPaywall},
+		{"paywall", "https://paywall.example.com/a", 200, `<html><body>Subscription required to continue reading this article. Subscribe now for full access.</body></html>`, analysis.ReasonPaywall},
 		{"unavailable", "https://down.example.com/a", 404, `not found`, analysis.ReasonUnavailable},
 		{"unprocessable", "https://empty.example.com/a", 200, ``, analysis.ReasonUnprocessable},
 		{"not_an_article", "https://login.example.com/a", 200, `<html><head><title>Login</title></head><body>` + strings.Repeat("sign in ", 40) + `</body></html>`, analysis.ReasonNotAnArticle},
@@ -371,7 +371,7 @@ func TestIntegration_RejectionNegativeCache(t *testing.T) {
 			if resp2.RejectionReason == nil || *resp2.RejectionReason != fx.reason {
 				t.Fatalf("cached reason = %v, want %q", resp2.RejectionReason, fx.reason)
 			}
-			if resp2.AttemptedAt == nil || *resp2.AttemptedAt != done.AttemptedAt.Format(time.RFC3339) {
+			if resp2.AttemptedAt == nil || *resp2.AttemptedAt != analysis.FormatRFC3339UTC(*done.AttemptedAt) {
 				t.Fatal("cached rejection must show the original attempt time")
 			}
 			if resp2.RescanAvailableAt == "" {
@@ -441,7 +441,7 @@ func TestIntegration_RescanCooldownEnforcement(t *testing.T) {
 	if codeEarly != 425 {
 		t.Fatalf("early rescan: code=%d, want 425 (err=%v)", codeEarly, errEarly)
 	}
-	if respEarly == nil || respEarly.RescanAvailableAt != availableAt.Format(time.RFC3339) {
+	if respEarly == nil || respEarly.RescanAvailableAt != analysis.FormatRFC3339UTC(availableAt) {
 		t.Fatalf("early rescan must return rescan_available_at=%v, got %+v", availableAt, respEarly)
 	}
 	if h.fetcher.totalCalls() != fetchCalls || h.llm.Calls != llmCalls {

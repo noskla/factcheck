@@ -31,7 +31,11 @@ func TestClassifyPage(t *testing.T) {
 		{name: "410 unavailable", doc: doc(410, "text/html", "gone"), wantReason: ReasonUnavailable},
 		{name: "500 unavailable", doc: doc(500, "text/html", "error"), wantReason: ReasonUnavailable},
 		{name: "paywall signal", doc: doc(200, "text/html", `<html><body>paywall: subscription required to continue reading this article</body></html>`), wantReason: ReasonPaywall},
-		{name: "login wall", doc: doc(200, "text/html", `<html><body>please log in to read the full article</body></html>`), wantReason: ReasonPaywall},
+		{name: "login wall", doc: doc(200, "text/html", `<html><body>please log in to continue reading the full article</body></html>`), wantReason: ReasonPaywall},
+		{name: "paywall meta tag", doc: doc(200, "text/html", `<html><head><meta name="citation_paywall" content="true"></head><body>`+strings.Repeat("article text ", 20)+`</body></html>`), wantReason: ReasonPaywall},
+		// Regression: citation attributes describing a *referenced* source's
+		// paywall must not flag the page itself (Wikipedia-style citations).
+		{name: "citation attribute is not a page paywall", doc: doc(200, "text/html", `<html><body><article>`+strings.Repeat("Real article text. ", 10)+`<cite><span title="Paid subscription required"><a href="https://nature.com/x">Referenced title</a></span></cite></article></body></html>`), wantArticle: true},
 		{name: "403 with paywall signal", doc: doc(403, "text/html", `<html><body>subscriber-only content</body></html>`), wantReason: ReasonPaywall},
 		{name: "403 without paywall", doc: doc(403, "text/html", `<html><body>forbidden</body></html>`), wantReason: ReasonUnavailable},
 		{name: "empty body unprocessable", doc: doc(200, "text/html", ``), wantReason: ReasonUnprocessable},

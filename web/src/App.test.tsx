@@ -1,0 +1,345 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "./App";
+import { content } from "./content";
+import type { AnalysisResponse } from "./api";
+
+// --- Fetch mock helpers ---
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function successResponse(overrides: Partial<AnalysisResponse> = {}): AnalysisResponse {
+  return {
+    status: "cached_success",
+    analysis_id: "a-1",
+    category: "politics",
+    misinformation_level: 12,
+    manipulation_level: 30,
+    bias_value: -1,
+    bias_applicable: true,
+    scanned_at: "2025-06-01T12:00:00Z",
+    rescan_available_at: "2025-06-15T12:00:00Z",
+    analyzer_version: "1",
+    source_limit: 100,
+    rescan_cooldown_hours: 336,
+    sources: [
+      {
+        url: "https://evidence-0.example.org/article/0",
+        role: "supporting",
+        fetch_status: "fetched",
+        used_in_decision: true,
+      },
+    ],
+    publisher_leaning: "center",
+    ...overrides,
+  };
+}
+
+function rejectionResponse(overrides: Partial<AnalysisResponse> = {}): AnalysisResponse {
+  return {
+    status: "cached_rejection",
+    analysis_id: "a-2",
+    bias_applicable: false,
+    rejection_reason: "paywall_or_login_required",
+    rejection_message: "This article requires a subscription or login, so it cannot be analyzed.",
+    attempted_at: "2025-06-01T12:00:00Z",
+    rescan_available_at: "2025-06-15T12:00:00Z",
+    source_limit: 100,
+    rescan_cooldown_hours: 336,
+    ...overrides,
+  };
+}
+
+function mockFetchOnce(body: unknown, status = 200) {
+  vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(body, status));
+}
+
+beforeEach(() => {
+  vi.stubGlobal("fetch", vi.fn());
+  // WebSocket is not exercised in these component tests.
+  vi.stubGlobal(
+    "WebSocket",
+    class {
+      close() {}
+      send() {}
+    },
+  );
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+async function submitUrl(url = "https://example.com/article") {
+  const user = userEvent.setup();
+  const input = screen.getByLabelText(content.formLabel);
+  await user.clear(input);
+  await user.type(input, url);
+  await user.click(screen.getByRole("button", { name: content.submitButton }));
+  return user;
+}
+
+describe("URL form", () => {
+  it("rejects an invalid URL client-side without calling the backend", async () => {
+    render(<App />);
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText(content.formLabel), "not-a-url");
+    await user.click(screen.getByRole("button", { name: content.submitButton }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(content.invalidUrl);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("submits a valid URL", async () => {
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/analyses");
+    expect(JSON.parse(init.body as string)).toEqual({ url: "https://example.com/article" });
+  });
+});
+
+describe("cached success", () => {
+  it("shows scores, original scan time, disclaimer, sources, and publisher reputation", async () => {
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+
+    expect(await screen.findByText("politics")).toBeInTheDocument();
+    expect(screen.getByText("12/100")).toBeInTheDocument();
+    expect(screen.getByText("30/100")).toBeInTheDocument();
+    // Disclaimer adjacent to every successful result.
+    expect(screen.getByText(content.disclaimer)).toBeInTheDocument();
+    // Semantic <time> with the original scan timestamp.
+    const time = screen.getByText((_, el) => el?.tagName === "TIME");
+    expect(time).toHaveAttribute("datetime", "2025-06-01T12:00:00Z");
+    // Visible timezone information.
+    expect(time.textContent).toMatch(/(UTC|GMT|[+-]\d{2}:?\d{2}|[A-Z]{2,5})/);
+    // Evidence source link rendered as text, not injected HTML.
+    expect(
+      screen.getByRole("link", { name: "https://evidence-0.example.org/article/0" }),
+    ).toBeInTheDocument();
+    // Publisher reputation separate from article scores.
+    expect(screen.getByText(content.publisherReputationTitle)).toBeInTheDocument();
+  });
+
+  it("renders untrusted values as text, never HTML", async () => {
+    mockFetchOnce(
+      successResponse({ category: '<img src=x onerror="window.__xss=1">' }),
+    );
+    render(<App />);
+    await submitUrl();
+    await screen.findByText(content.disclaimer);
+    expect(document.querySelector("img")).toBeNull();
+    expect((window as unknown as { __xss?: number }).__xss).toBeUndefined();
+  });
+});
+
+describe("cached rejection", () => {
+  it("shows the safe reason and attempt time with no scores", async () => {
+    mockFetchOnce(rejectionResponse());
+    render(<App />);
+    await submitUrl();
+
+    expect(await screen.findByText(content.rejectionTitle)).toBeInTheDocument();
+    expect(
+      screen.getByText("This article requires a subscription or login, so it cannot be analyzed."),
+    ).toBeInTheDocument();
+    // No fabricated scores on rejected pages.
+    expect(screen.queryByText(/\/100/)).not.toBeInTheDocument();
+    expect(screen.queryByText(content.misinformationLabel)).not.toBeInTheDocument();
+    // No success disclaimer on a rejection.
+    expect(screen.queryByText(content.disclaimer)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    "paywall_or_login_required",
+    "unavailable",
+    "unprocessable",
+    "not_an_article",
+  ])("renders rejection reason %s without scores", async (reason) => {
+    mockFetchOnce(rejectionResponse({ rejection_reason: reason }));
+    render(<App />);
+    await submitUrl();
+    expect(await screen.findByText(content.rejectionTitle)).toBeInTheDocument();
+    expect(screen.queryByText(/\/100/)).not.toBeInTheDocument();
+  });
+});
+
+describe("rescan button cooldown states", () => {
+  const scannedAt = new Date("2025-06-01T12:00:00Z");
+  const availableAt = new Date("2025-06-15T12:00:00Z"); // exactly +14 days
+
+  // Control the clock by mocking Date.now (real timers stay active so
+  // userEvent and waitFor keep working).
+  function setNow(d: Date) {
+    vi.spyOn(Date, "now").mockReturnValue(d.getTime());
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("is disabled with accessible availability text before the boundary", async () => {
+    setNow(new Date(scannedAt.getTime() + 1000)); // just after scan
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+
+    const button = await screen.findByRole("button", {
+      name: new RegExp(content.rescanButtonDisabled),
+    });
+    expect(button).toBeDisabled();
+    // Accessible availability text includes the localized date/time (shown on
+    // the button and in the description paragraph).
+    expect(
+      screen.getAllByText(new RegExp(content.rescanAvailableAtLabel)).length,
+    ).toBeGreaterThanOrEqual(1);
+  });
+
+  it("is enabled exactly at the 14-day boundary", async () => {
+    setNow(availableAt);
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+
+    const button = await screen.findByRole("button", { name: content.rescanButton });
+    expect(button).toBeEnabled();
+  });
+
+  it("is disabled one millisecond before the boundary", async () => {
+    setNow(new Date(availableAt.getTime() - 1));
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+
+    const button = await screen.findByRole("button", {
+      name: new RegExp(content.rescanButtonDisabled),
+    });
+    expect(button).toBeDisabled();
+  });
+
+  it("sends a reanalyze request on click when eligible", async () => {
+    setNow(availableAt);
+    mockFetchOnce(successResponse());
+    render(<App />);
+    const user = userEvent.setup();
+    await submitUrl();
+
+    const button = await screen.findByRole("button", { name: content.rescanButton });
+    mockFetchOnce(
+      {
+        status: "queued",
+        analysis_id: "a-3",
+        ticket: "t-1",
+        bias_applicable: false,
+        source_limit: 100,
+        rescan_cooldown_hours: 336,
+      } satisfies Partial<AnalysisResponse>,
+      202,
+    );
+    // Ticket issuance for the progress socket.
+    mockFetchOnce({ ticket: "t-2", expires_at: "2025-06-15T12:02:00Z" });
+    await user.click(button);
+
+    await waitFor(() => {
+      const calls = vi.mocked(fetch).mock.calls.map((c) => c[0] as string);
+      expect(calls).toContain("/api/analyses/a-1/reanalyze");
+    });
+  });
+
+  it("keeps the previous result visible and removes the enabled button while a rescan is queued", async () => {
+    setNow(availableAt);
+    mockFetchOnce(successResponse());
+    render(<App />);
+    const user = userEvent.setup();
+    await submitUrl();
+
+    const button = await screen.findByRole("button", { name: content.rescanButton });
+    mockFetchOnce(
+      {
+        status: "queued",
+        analysis_id: "a-3",
+        ticket: "t-1",
+        bias_applicable: false,
+        source_limit: 100,
+        rescan_cooldown_hours: 336,
+      } satisfies Partial<AnalysisResponse>,
+      202,
+    );
+    mockFetchOnce({ ticket: "t-2", expires_at: "2025-06-15T12:02:00Z" });
+    await user.click(button);
+
+    // While queued, progress shows and no enabled rescan button remains.
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: content.rescanButton }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("does not call the backend while the button is disabled before the boundary", async () => {
+    setNow(new Date(scannedAt.getTime() + 1000));
+    mockFetchOnce(successResponse());
+    render(<App />);
+    await submitUrl();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const button = screen.getByRole("button", {
+      name: new RegExp(content.rescanButtonDisabled),
+    });
+    expect(button).toBeDisabled();
+  });
+});
+
+describe("blocked and failed states", () => {
+  it("shows the blocked state", async () => {
+    mockFetchOnce({
+      status: "blocked",
+      analysis_id: "",
+      bias_applicable: false,
+      source_limit: 100,
+      rescan_cooldown_hours: 336,
+    });
+    render(<App />);
+    await submitUrl();
+    expect(await screen.findByText(content.blockedTitle)).toBeInTheDocument();
+  });
+
+  it("shows the failed state without storing a rejection", async () => {
+    mockFetchOnce(successResponse({ status: "failed" }));
+    render(<App />);
+    await submitUrl();
+    expect(await screen.findByText(content.failedTitle)).toBeInTheDocument();
+    expect(screen.queryByText(content.rejectionTitle)).not.toBeInTheDocument();
+  });
+});
+
+describe("timestamps", () => {
+  it("formats to the minute with visible timezone", async () => {
+    mockFetchOnce(successResponse({ scanned_at: "2025-06-01T12:34:56Z" }));
+    render(<App />);
+    await submitUrl();
+    const time = await screen.findByText((_, el) => el?.tagName === "TIME");
+    // Seconds are not displayed; timezone is visible.
+    expect(time.textContent).not.toContain(":56");
+    expect(time.textContent).toMatch(/(UTC|GMT|[+-]\d{2}:?\d{2}|[A-Z]{2,5})/);
+  });
+
+  it("cached results keep the original scan time, not the read time", async () => {
+    // The cache is read long after the scan; the displayed instant must be
+    // the original scanned_at from the backend, unchanged.
+    mockFetchOnce(successResponse({ scanned_at: "2025-06-01T12:00:00Z" }));
+    render(<App />);
+    await submitUrl();
+    const time = await screen.findByText((_, el) => el?.tagName === "TIME");
+    expect(time).toHaveAttribute("datetime", "2025-06-01T12:00:00Z");
+  });
+});

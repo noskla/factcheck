@@ -21,7 +21,13 @@ const AnalyzerVersion = "1"
 // timestamp. The backend computes this with its own UTC clock; clients never
 // supply eligibility or timestamps.
 func RescanAvailableAt(terminalTime time.Time) time.Time {
-	return terminalTime.Add(UserRescanCooldown)
+	return terminalTime.UTC().Add(UserRescanCooldown)
+}
+
+// FormatRFC3339UTC renders a timestamp in RFC 3339 UTC, regardless of the
+// location the database driver scanned it into.
+func FormatRFC3339UTC(t time.Time) string {
+	return t.UTC().Format(time.RFC3339)
 }
 
 // TruncateMinute truncates a timestamp to minute precision in UTC, as

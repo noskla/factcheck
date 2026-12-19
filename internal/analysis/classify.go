@@ -54,7 +54,7 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 	if doc.StatusCode == 401 || doc.StatusCode == 403 {
 		// 403 can be a bot-block; treat as unavailable rather than paywall
 		// unless paywall signals are present.
-		if hasPaywallSignals(doc) {
+		if hasPaywallSignals(doc, extractMainText(doc.Body)) {
 			return Classification{Reason: ReasonPaywall}
 		}
 		return Classification{Reason: ReasonUnavailable}
@@ -65,11 +65,11 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 	if doc.StatusCode < 200 || doc.StatusCode >= 300 {
 		return Classification{Reason: ReasonUnavailable}
 	}
-	if hasPaywallSignals(doc) {
-		return Classification{Reason: ReasonPaywall}
-	}
 
 	text := extractMainText(doc.Body)
+	if hasPaywallSignals(doc, text) {
+		return Classification{Reason: ReasonPaywall}
+	}
 	if len(bytes.TrimSpace(doc.Body)) == 0 || len(strings.TrimSpace(text)) < 80 {
 		// Empty extraction or too little text to be an article.
 		if looksLikeNonArticle(doc) {
@@ -87,20 +87,45 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 	}
 }
 
-func hasPaywallSignals(doc *fetcher.Document) bool {
-	body := strings.ToLower(string(doc.Body))
-	signals := []string{
-		"paywall", "subscriber-only", "subscription required",
-		"please log in", "sign in to continue", "this article is for subscribers",
-		"metered paywall", "cmeter", "data-paywall",
+// hasPaywallSignals detects access controls from (a) dedicated meta tags and
+// headers and (b) the VISIBLE text of the page. It deliberately does not
+// substring-match raw HTML: citation attributes such as
+// title="Paid subscription required" describe a *referenced* source, not the
+// page itself, and must not trigger a paywall rejection.
+func hasPaywallSignals(doc *fetcher.Document, visibleText string) bool {
+	raw := strings.ToLower(string(doc.Body))
+	// Dedicated paywall meta tags / structured markers.
+	metaSignals := []string{
+		`name="citation_paywall"`,
+		`name="paywall"`,
+		`class="paywall`,
+		`id="paywall`,
+		"data-paywall",
+		"cmeter",
 	}
-	for _, s := range signals {
-		if strings.Contains(body, s) {
+	for _, s := range metaSignals {
+		if strings.Contains(raw, s) {
 			return true
 		}
 	}
 	if strings.Contains(strings.ToLower(doc.Header.Get("X-Paywall")), "true") {
 		return true
+	}
+	// Strong phrases in the visible text only.
+	text := strings.ToLower(visibleText)
+	textSignals := []string{
+		"subscription required to continue",
+		"please log in to continue",
+		"sign in to continue reading",
+		"this article is for subscribers",
+		"subscriber-only content",
+		"subscribe to continue reading",
+		"paywall: subscription required",
+	}
+	for _, s := range textSignals {
+		if strings.Contains(text, s) {
+			return true
+		}
 	}
 	return false
 }
