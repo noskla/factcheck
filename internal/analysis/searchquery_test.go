@@ -31,9 +31,9 @@ func TestBuildSearchQueryRespectsBudgets(t *testing.T) {
 
 func TestBuildSearchQueriesMultipleAngles(t *testing.T) {
 	title := "Cuban Parliament Warns of Significant Loss"
-	queries := buildSearchQueries(title, "Leading excerpt body.")
-	if len(queries) != 3 {
-		t.Fatalf("expected 3 search angles, got %d: %v", len(queries), queries)
+	queries := buildSearchQueries(title, "Leading excerpt body. More detail follows here. ")
+	if len(queries) != 5 {
+		t.Fatalf("expected 5 search angles, got %d: %v", len(queries), queries)
 	}
 	seen := map[string]bool{}
 	for _, q := range queries {
@@ -47,6 +47,12 @@ func TestBuildSearchQueriesMultipleAngles(t *testing.T) {
 	}
 	if queries[2] != "cuban parliament warns significant loss" {
 		t.Fatalf("key-terms angle = %q", queries[2])
+	}
+	if queries[3] != "cuban parliament warns significant loss fact check" {
+		t.Fatalf("fact-check angle = %q", queries[3])
+	}
+	if queries[4] != "Leading excerpt body." {
+		t.Fatalf("leading-sentence angle = %q", queries[4])
 	}
 }
 

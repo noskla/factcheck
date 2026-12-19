@@ -660,9 +660,12 @@ func buildSearchQuery(title, text string) string {
 
 // buildSearchQueries builds several complementary search angles for thorough
 // evidence gathering: the topic query (title + leading excerpt), the title
-// alone, and the article's distinctive key terms. A single query caps out at
-// the provider's per-query result limit, so multiple angles are what allow
-// research to go beyond that limit. Duplicates and empty queries are dropped.
+// alone, the article's distinctive key terms, a fact-check angle (surfaces
+// debunkings and contradicting evidence), and the leading sentence. A single
+// query caps out at the provider's per-query result limit, and real-world
+// fetch success rates are well below 100%, so multiple angles are what allow
+// research to gather enough readable sources. Duplicates and empty queries
+// are dropped.
 func buildSearchQueries(title, text string) []string {
 	var queries []string
 	seen := map[string]bool{}
@@ -677,9 +680,25 @@ func buildSearchQueries(title, text string) []string {
 	add(buildSearchQuery(title, text))
 	add(buildSearchQuery(title, ""))
 	if terms := sources.KeyTerms(title); len(terms) > 0 {
-		add(strings.Join(terms, " "))
+		joined := strings.Join(terms, " ")
+		add(joined)
+		add(joined + " fact check")
 	}
+	add(buildSearchQuery("", firstSentence(text)))
 	return queries
+}
+
+// firstSentence returns the leading sentence of the article text (bounded),
+// used as a natural-phrasing search angle.
+func firstSentence(text string) string {
+	text = strings.TrimSpace(text)
+	if i := strings.Index(text, ". "); i > 0 {
+		text = text[:i+1]
+	}
+	if len(text) > 300 {
+		text = text[:300]
+	}
+	return text
 }
 
 // candidateKey returns a deduplication key for a search candidate URL: the
