@@ -116,9 +116,11 @@ async function submitUrl(url = "https://example.com/article") {
 }
 
 describe("Sidebar", () => {
-  it("shows the brand and a nav button that focuses the URL input", async () => {
+  it("shows the brand, copyright, legal disclaimer, and a nav button that focuses the URL input", async () => {
     render(<App />);
     expect(screen.getByText(content.appTitle)).toBeInTheDocument();
+    expect(screen.getByText(content.sidebarCopyright)).toBeInTheDocument();
+    expect(screen.getByText(content.sidebarLegal)).toBeInTheDocument();
     const user = userEvent.setup();
     const nav = screen.getByRole("navigation", { name: content.navLabel });
     await user.click(within(nav).getByRole("button", { name: content.navAnalyze }));

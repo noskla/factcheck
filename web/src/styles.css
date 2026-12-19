@@ -89,6 +89,8 @@ button { font: inherit; }
   border-top: 1px solid var(--line);
   font: 400 12px/1.6 var(--mono); color: var(--muted);
 }
+.sidebar__copyright { color: var(--ink); }
+.sidebar__legal { margin-top: 10px; font-size: 11px; line-height: 1.5; }
 
 /* ---------- Main + URL form ---------- */
 .main { padding: 48px 52px 48px 56px; min-width: 0; }
@@ -249,7 +251,7 @@ button { font: inherit; }
 @media (max-width: 900px) {
   .app-shell { grid-template-columns: 1fr; }
   .sidebar { padding: 20px; border-right: 0; border-bottom: 1px solid var(--line); }
-  .sidebar__foot { display: none; }
+  .sidebar__foot { margin-top: 24px; }
   .nav { margin: 16px -20px 0; }
   .nav a, .nav span, .nav button { padding: 0 20px; }
   .main { padding: 32px 20px 40px; }
