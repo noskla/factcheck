@@ -8,6 +8,7 @@ import {
   type ProgressEvent,
 } from "./api";
 import {
+  Icon,
   ProgressView,
   RejectionPanel,
   ResultView,
@@ -173,54 +174,63 @@ export default function App() {
     (state.phase === "cached_rejection" || state.phase === "rejected") && state.result;
 
   return (
-    <main className="app">
-      <header>
-        <h1>{content.appTitle}</h1>
-        <p className="subtitle">{content.appSubtitle}</p>
-      </header>
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">{content.appTitle}</div>
+        <p className="tagline">{content.appTagline}</p>
+        <nav className="nav" aria-label={content.navLabel}>
+          <span aria-current="page">
+            <Icon name="analyze" />
+            {content.navAnalyze}
+          </span>
+        </nav>
+        <p className="sidebar__foot">{content.sidebarFoot}</p>
+      </aside>
 
-      <UrlForm onSubmit={handleSubmit} busy={busy} />
+      <main className="main">
+        <UrlForm onSubmit={handleSubmit} busy={busy} />
 
-      {state.phase === "idle" && <p className="hint">{content.idleHint}</p>}
+        {state.phase === "idle" && <p className="hint">{content.idleHint}</p>}
 
-      {inProgress && <ProgressView state={state} />}
+        {inProgress && <ProgressView state={state} />}
 
-      {showCachedResult && state.result && (
-        <ResultView
-          result={state.result}
-          cooldown={state.cooldown}
-          onRescan={handleRescan}
-        />
-      )}
+        {showCachedResult && state.result && (
+          <ResultView
+            result={state.result}
+            cooldown={state.cooldown}
+            onRescan={handleRescan}
+          />
+        )}
 
-      {showRejection && state.result && (
-        <RejectionPanel
-          result={state.result}
-          cooldown={state.cooldown}
-          onRescan={handleRescan}
-        />
-      )}
+        {showRejection && state.result && (
+          <RejectionPanel
+            result={state.result}
+            cooldown={state.cooldown}
+            onRescan={handleRescan}
+          />
+        )}
 
-      {state.phase === "blocked" && (
-        <section className="blocked" role="alert">
-          <h2>{content.blockedTitle}</h2>
-          <p>{content.blockedBody}</p>
-        </section>
-      )}
+        {state.phase === "blocked" && (
+          <section className="panel" role="alert">
+            <h2>{content.blockedTitle}</h2>
+            <p>{content.blockedBody}</p>
+          </section>
+        )}
 
-      {state.phase === "failed" && (
-        <section className="failed" role="alert">
-          <h2>{content.failedTitle}</h2>
-          <p>{content.failedBody}</p>
-        </section>
-      )}
+        {state.phase === "failed" && (
+          <section className="panel panel--error" role="alert">
+            <h2>{content.failedTitle}</h2>
+            <p>{content.failedBody}</p>
+          </section>
+        )}
 
-      {state.phase === "error" && (
-        <p role="alert" className="field-error">
-          {state.error ?? content.errorGeneric}
-        </p>
-      )}
-    </main>
+        {state.phase === "error" && (
+          <p role="alert" className="field-error">
+            {state.error ?? content.errorGeneric}
+          </p>
+        )}
+      </main>
+    </div>
   );
 }
 

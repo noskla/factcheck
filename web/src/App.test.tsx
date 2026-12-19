@@ -141,8 +141,13 @@ describe("cached success", () => {
     await submitUrl();
 
     expect(await screen.findByText("politics")).toBeInTheDocument();
-    expect(screen.getByText("12/100")).toBeInTheDocument();
-    expect(screen.getByText("30/100")).toBeInTheDocument();
+    // Scores render as value + bar (the "/100" is a separate small element).
+    expect(
+      screen.getByRole("img", { name: `${content.misinformationLabel}: 12 out of 100` }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: `${content.manipulationLabel}: 30 out of 100` }),
+    ).toBeInTheDocument();
     // Disclaimer adjacent to every successful result.
     expect(screen.getByText(content.disclaimer)).toBeInTheDocument();
     // Semantic <time> with the original scan timestamp.
@@ -162,7 +167,7 @@ describe("cached success", () => {
     mockFetchOnce(successResponse());
     render(<App />);
     await submitUrl();
-    expect(await screen.findByText(content.rationaleTitle)).toBeInTheDocument();
+    expect(await screen.findByText(content.keyFindingsTitle)).toBeInTheDocument();
     expect(
       screen.getByText(
         "The article's claims are largely supported by the cited evidence, though the framing is loaded.",
@@ -178,7 +183,7 @@ describe("cached success", () => {
     const user = userEvent.setup();
     await submitUrl();
 
-    await screen.findByText(content.rationaleTitle);
+    await screen.findByText(content.keyFindingsTitle);
     // The FULL text is present (never cut off with an ellipsis).
     expect(screen.getByText(longRationale)).toBeInTheDocument();
 
@@ -197,7 +202,7 @@ describe("cached success", () => {
     mockFetchOnce(successResponse({ rationale: "Short and complete rationale." }));
     render(<App />);
     await submitUrl();
-    await screen.findByText(content.rationaleTitle);
+    await screen.findByText(content.keyFindingsTitle);
     expect(
       screen.queryByRole("button", { name: new RegExp(content.rationaleShowMore) }),
     ).not.toBeInTheDocument();
@@ -209,7 +214,7 @@ describe("cached success", () => {
     render(<App />);
     await submitUrl();
     await screen.findByText(content.disclaimer);
-    expect(screen.queryByText(content.rationaleTitle)).not.toBeInTheDocument();
+    expect(screen.queryByText(content.keyFindingsTitle)).not.toBeInTheDocument();
   });
 
   it("shows the grounded publisher description with its evidence source", async () => {
@@ -228,11 +233,10 @@ describe("cached success", () => {
     expect(
       await screen.findByText("United24 Media is a Ukrainian government-run platform."),
     ).toBeInTheDocument();
-    // ...with a link to the evidence it is grounded in.
-    expect(screen.getByRole("link", { name: content.publisherEvidenceLabel })).toHaveAttribute(
-      "href",
-      "https://en.wikipedia.org/wiki/United24_Media",
-    );
+    // ...with a link to the evidence it is grounded in (link text is the URL).
+    expect(
+      screen.getByRole("link", { name: "https://en.wikipedia.org/wiki/United24_Media" }),
+    ).toHaveAttribute("href", "https://en.wikipedia.org/wiki/United24_Media");
     // A bare "unknown" leaning is not shown when a description exists.
     expect(screen.queryByText(content.publisherLeaningLabel)).not.toBeInTheDocument();
   });
@@ -496,10 +500,9 @@ describe("live progress stepper", () => {
     act(() => ws.emit(progressEvent(3, { phase: "completed" })));
 
     // The assessment replaces the progress UI entirely.
-    await screen.findByText(content.scoresTitle);
+    await screen.findByRole("img", { name: `${content.misinformationLabel}: 12 out of 100` });
     await waitFor(() => expect(container.querySelector(".progress-steps")).toBeNull());
     expect(screen.queryByText("Synthesizing assessment")).not.toBeInTheDocument();
-    expect(screen.getByText("12/100")).toBeInTheDocument();
   });
 });
 

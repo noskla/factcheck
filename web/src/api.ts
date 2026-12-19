@@ -24,6 +24,8 @@ export interface AnalysisResponse {
     | "rescan_not_available"
     | "succeeded";
   analysis_id: string;
+  /** Extracted article title (absent on analyses from before it was stored). */
+  title?: string;
   ticket?: string;
   category?: string;
   misinformation_level?: number;
@@ -48,6 +50,7 @@ export interface AnalysisResponse {
   publisher_description?: string;
   publisher_evidence_url?: string;
   publisher_confidence?: string;
+  publisher_domain?: string;
   content_changed?: boolean;
 }
 

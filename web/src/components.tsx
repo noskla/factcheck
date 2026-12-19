@@ -1,13 +1,74 @@
 // Presentational components. Untrusted values are rendered as text only;
-// dangerouslySetInnerHTML is never used.
+// dangerouslySetInnerHTML is never used. Styling follows the Nexora design
+// (dark theme, mono labels, accent bars); layout classes live in styles.css.
 
 import { useEffect, useState } from "react";
-import type { AnalysisResponse } from "./api";
+import type { AnalysisResponse, SourceDTO } from "./api";
 import { formatTimestamp } from "./api";
 import { content } from "./content";
 import type { State } from "./stateMachine";
 
-/** Semantic timestamp rendered to the minute with visible timezone. */
+/* ---------- Icons (inline SVG; no sprite / no injected HTML) ---------- */
+
+const ICON_PATHS = {
+  analyze: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <circle cx="12" cy="12" r="3.5" />
+    </>
+  ),
+  rescan: <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v4h-4" />,
+  alert: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7.5V13M12 16.5v.01" />
+    </>
+  ),
+  warn: (
+    <>
+      <path d="M12 3.5 21.5 20h-19z" />
+      <path d="M12 10v4.5M12 17.2v.01" />
+    </>
+  ),
+  check: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="m8 12.3 2.8 2.8 5.5-5.6" />
+    </>
+  ),
+  person: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <circle cx="12" cy="10" r="2.5" />
+      <path d="M7.5 17c1-2.4 2.7-3.3 4.5-3.3s3.5.9 4.5 3.3" />
+    </>
+  ),
+  info: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 11v5M12 7.5v.01" />
+    </>
+  ),
+  globe: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" />
+    </>
+  ),
+} as const;
+
+export type IconName = keyof typeof ICON_PATHS;
+
+export function Icon({ name, className }: { name: IconName; className?: string }) {
+  return (
+    <svg className={className ?? "icon"} viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      {ICON_PATHS[name]}
+    </svg>
+  );
+}
+
+/* ---------- Timestamp ---------- */
+
 export function Timestamp({ iso, label }: { iso: string; label: string }) {
   return (
     <p className="timestamp">
@@ -17,22 +78,15 @@ export function Timestamp({ iso, label }: { iso: string; label: string }) {
   );
 }
 
-/** URL submission form with client-side validation that does not replace
- * backend validation. */
-export function UrlForm({
-  onSubmit,
-  busy,
-}: {
-  onSubmit: (url: string) => void;
-  busy: boolean;
-}) {
+/* ---------- URL form ---------- */
+
+export function UrlForm({ onSubmit, busy }: { onSubmit: (url: string) => void; busy: boolean }) {
   const [url, setUrl] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = url.trim();
-    // Conservative client-side check; the backend remains authoritative.
     if (!/^https?:\/\/\S+$/i.test(trimmed)) {
       setError(content.invalidUrl);
       return;
@@ -59,7 +113,8 @@ export function UrlForm({
           disabled={busy}
           required
         />
-        <button type="submit" disabled={busy}>
+        <button type="submit" className="button" disabled={busy}>
+          <Icon name="analyze" />
           {busy ? content.submittingButton : content.submitButton}
         </button>
       </div>
@@ -72,79 +127,15 @@ export function UrlForm({
   );
 }
 
-/** Rescan button rendered on every cached page. The backend is authoritative
- * for eligibility: the button uses the server-provided rescan_available_at
- * instant only to toggle its disabled display state, and the server rechecks
- * authorization, rate limits, and cooldown on every click. */
-export function RescanButton({
-  cooldown,
-  onRescan,
-}: {
-  cooldown: { rescanAvailableAt: string; rescanning: boolean };
-  onRescan: () => void;
-}) {
-  const availableMs = new Date(cooldown.rescanAvailableAt).getTime();
-  const [nowMs, setNowMs] = useState(() => Date.now());
+/* ---------- Progress stepper ---------- */
 
-  // Re-evaluate the display state as time passes so the button enables
-  // exactly at the boundary without a reload.
-  useEffect(() => {
-    const remaining = availableMs - nowMs;
-    if (remaining <= 0) return;
-    // Check at most once a minute; also schedule the exact boundary.
-    const delay = Math.min(remaining + 50, 60_000);
-    const t = setTimeout(() => setNowMs(Date.now()), delay);
-    return () => clearTimeout(t);
-  }, [nowMs, availableMs]);
-
-  const eligible = nowMs >= availableMs;
-  const disabled = !eligible || cooldown.rescanning;
-
-  // The button keeps a stable action label; the availability instant is shown
-  // exactly once, in the description below (wired via aria-describedby), so
-  // the same information is never rendered twice.
-  const buttonLabel = cooldown.rescanning ? content.rescanningLabel : content.rescanButton;
-  const description = cooldown.rescanning
-    ? null // the button label already says "Rescan in progress…"
-    : !eligible
-      ? `${content.rescanAvailableAtLabel} ${formatTimestamp(cooldown.rescanAvailableAt)}`
-      : null;
-
-  return (
-    <div className="rescan">
-      <button
-        type="button"
-        onClick={onRescan}
-        disabled={disabled}
-        aria-describedby={description ? "rescan-availability" : undefined}
-      >
-        {buttonLabel}
-      </button>
-      {description && (
-        <p id="rescan-availability" className="rescan-availability">
-          {description}
-        </p>
-      )}
-    </div>
-  );
-}
-
-/** Step-by-step progress, like Mistral/ChatGPT: a vertical stepper where each
- * reached step appears below the previous one. Completed steps show a
- * checkmark, the current step shows a spinner with any live detail (source
- * count / host). Future steps are not rendered until reached. The whole
- * stepper is hidden once a terminal event arrives and the assessment shows.
- * Announced via aria-live="polite". */
 export function ProgressView({ state }: { state: State }) {
   const currentPhase = state.progress?.phase ?? "validating";
   const foundIndex = content.progressSteps.findIndex((s) => s.key === currentPhase);
-  // Unknown/terminal phase: keep the last reached step rather than resetting.
   const currentIndex = foundIndex === -1 ? content.progressSteps.length - 1 : foundIndex;
   const completed = state.progress?.completed_sources;
   const limit = state.progress?.source_limit ?? state.result?.source_limit;
   const host = state.progress?.current_source?.host;
-
-  // Progressive reveal: render steps up to and including the current one.
   const visible = content.progressSteps.slice(0, currentIndex + 1);
 
   return (
@@ -178,57 +169,228 @@ export function ProgressView({ state }: { state: State }) {
   );
 }
 
-function ScoreBar({ label, value, explanation }: { label: string; value: number; explanation: string }) {
+/* ---------- Rescan ---------- */
+
+export function RescanButton({
+  cooldown,
+  onRescan,
+}: {
+  cooldown: { rescanAvailableAt: string; rescanning: boolean };
+  onRescan: () => void;
+}) {
+  const availableMs = new Date(cooldown.rescanAvailableAt).getTime();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const remaining = availableMs - nowMs;
+    if (remaining <= 0) return;
+    const delay = Math.min(remaining + 50, 60_000);
+    const t = setTimeout(() => setNowMs(Date.now()), delay);
+    return () => clearTimeout(t);
+  }, [nowMs, availableMs]);
+
+  const eligible = nowMs >= availableMs;
+  const disabled = !eligible || cooldown.rescanning;
+  const buttonLabel = cooldown.rescanning ? content.rescanningLabel : content.rescanButton;
+  const description = cooldown.rescanning
+    ? null
+    : !eligible
+      ? `${content.rescanAvailableAtLabel} ${formatTimestamp(cooldown.rescanAvailableAt)}`
+      : null;
+
   return (
-    <div className="score">
-      <div className="score-header">
-        <span id={`${label}-label`}>{label}</span>
-        <span className="score-value" aria-labelledby={`${label}-label`}>
-          {value}/100
-        </span>
-      </div>
-      <div
-        className="score-track"
-        role="img"
-        aria-label={`${label}: ${value} out of 100`}
+    <div className="rescan">
+      <button
+        type="button"
+        className="button"
+        onClick={onRescan}
+        disabled={disabled}
+        aria-describedby={description ? "rescan-availability" : undefined}
       >
-        <div className="score-fill" style={{ width: `${value}%` }} />
-      </div>
-      <p className="score-explanation">{explanation}</p>
-    </div>
-  );
-}
-
-/** Long rationales are clamped to a few lines with a clickable toggle that
- * expands to the full text — the reasoning is never cut off. Shorter
- * rationales render in full with no toggle. */
-const RATIONALE_COLLAPSE_CHARS = 200;
-
-function Rationale({ text }: { text: string }) {
-  const [expanded, setExpanded] = useState(false);
-  const isLong = text.length > RATIONALE_COLLAPSE_CHARS;
-  const clamped = isLong && !expanded;
-  return (
-    <div className="rationale">
-      <h3>{content.rationaleTitle}</h3>
-      <p className={clamped ? "rationale-text clamped" : "rationale-text"}>{text}</p>
-      {isLong && (
-        <button
-          type="button"
-          className="rationale-toggle"
-          onClick={() => setExpanded((e) => !e)}
-          aria-expanded={expanded}
-        >
-          {expanded ? content.rationaleShowLess : content.rationaleShowMore}
-          <span aria-hidden="true">{expanded ? " ▲" : " ▼"}</span>
-        </button>
+        <Icon name="rescan" />
+        {buttonLabel}
+      </button>
+      {description && (
+        <p id="rescan-availability" className="rescan-availability">
+          {description}
+        </p>
       )}
     </div>
   );
 }
 
-/** Successful result: scores with explanations, original scan time, edit
- * disclaimer, sources, and publisher reputation kept separate. */
+/* ---------- Score metric (label + value + bar) ---------- */
+
+function Metric({ label, value }: { label: string; value: number }) {
+  return (
+    <div className="metric">
+      <h3 className="label label--sm">{label}</h3>
+      <span className="score">
+        {value}
+        <small>/100</small>
+      </span>
+      <div className="bar" role="img" aria-label={`${label}: ${value} out of 100`}>
+        <span style={{ "--value": `${value}%` } as React.CSSProperties} />
+      </div>
+    </div>
+  );
+}
+
+/* ---------- Political tone ---------- */
+
+const TONE_STOPS = [
+  { value: -2, label: "Far-left" },
+  { value: -1, label: "Left" },
+  { value: 0, label: "Center" },
+  { value: 1, label: "Right" },
+  { value: 2, label: "Far-right" },
+] as const;
+
+function toneLabel(biasValue: number | null | undefined, biasApplicable: boolean): string {
+  if (!biasApplicable || biasValue === null || biasValue === undefined) return content.neutralLabel;
+  return content.biasLabels[String(biasValue)] ?? content.biasLabels["0"];
+}
+
+function ToneScale({
+  biasValue,
+  biasApplicable,
+}: {
+  biasValue?: number | null;
+  biasApplicable: boolean;
+}) {
+  const neutral = !biasApplicable || biasValue === null || biasValue === undefined;
+  const active = neutral ? null : biasValue;
+  return (
+    <section className={`section tone${neutral ? " tone--neutral" : ""}`} aria-label={content.politicalToneTitle}>
+      <h2 className="label">{content.politicalToneTitle}</h2>
+      <p className="tone__now">
+        <Icon name="person" />
+        {toneLabel(biasValue, biasApplicable)}
+      </p>
+      <div className="scale" role="list" aria-label={content.politicalToneTitle}>
+        {TONE_STOPS.map((s) => (
+          <span
+            key={s.value}
+            className="stop"
+            role="listitem"
+            aria-current={!neutral && active === s.value ? "true" : undefined}
+          >
+            {s.label}
+          </span>
+        ))}
+      </div>
+      <div className="neutral">
+        <span className="pill" aria-current={neutral ? "true" : undefined}>
+          {content.neutralLabel}
+        </span>
+        <small>{content.neutralHint}</small>
+      </div>
+      <p className="tone__note">{content.scoreExplanations.bias}</p>
+    </section>
+  );
+}
+
+/* ---------- Key findings (renders the AI rationale) ---------- */
+
+const RATIONALE_COLLAPSE_CHARS = 200;
+
+function KeyFindings({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const isLong = text.length > RATIONALE_COLLAPSE_CHARS;
+  const clamped = isLong && !expanded;
+  return (
+    <section className="section" aria-label={content.keyFindingsTitle}>
+      <h2 className="label">{content.keyFindingsTitle}</h2>
+      <div className="findings">
+        <div className="finding finding--info">
+          <Icon name="info" />
+          <div>
+            <p className={clamped ? "rationale-text clamped" : "rationale-text"}>{text}</p>
+            {isLong && (
+              <button
+                type="button"
+                className="rationale-toggle"
+                onClick={() => setExpanded((e) => !e)}
+                aria-expanded={expanded}
+              >
+                {expanded ? content.rationaleShowLess : content.rationaleShowMore}
+                <span aria-hidden="true">{expanded ? " ▲" : " ▼"}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ---------- Sources ---------- */
+
+function SourcesList({ sources }: { sources: SourceDTO[] }) {
+  if (sources.length === 0) return null;
+  return (
+    <section className="section" aria-label={content.sourcesTitle}>
+      <h2 className="label">
+        {content.sourcesTitle} ({sources.length})
+      </h2>
+      <ol className="sources">
+        {sources.map((s, i) => (
+          <li key={`${s.url}-${i}`} className="source">
+            <a href={s.url} rel="noopener noreferrer nofollow" target="_blank">
+              {s.url}
+            </a>
+            {s.fetch_status === "fetched" ? (
+              <span className={`tag tag--${s.role}`}>{s.role}</span>
+            ) : (
+              <span className="source-status">{s.fetch_status}</span>
+            )}
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+/* ---------- Publisher reputation ---------- */
+
+function PublisherCard({ result }: { result: AnalysisResponse }) {
+  const hasInfo =
+    result.publisher_description ||
+    (result.publisher_leaning && result.publisher_leaning !== "unknown");
+  if (!hasInfo) return null;
+  const domain = result.publisher_domain ?? "";
+  return (
+    <section className="section publisher" aria-label={content.publisherReputationTitle}>
+      <h2 className="label">{content.publisherReputationTitle}</h2>
+      {domain && (
+        <div className="publisher__head">
+          <Icon name="globe" className="publisher__logo" />
+          <div>
+            <strong className="publisher__name">{domain}</strong>
+            <span className="publisher__domain">{domain}</span>
+          </div>
+        </div>
+      )}
+      {result.publisher_description && <p className="publisher__desc">{result.publisher_description}</p>}
+      {result.publisher_leaning && result.publisher_leaning !== "unknown" && (
+        <p className="publisher__desc">
+          <strong>{content.publisherLeaningLabel}:</strong> {result.publisher_leaning}
+        </p>
+      )}
+      {result.publisher_evidence_url && (
+        <p className="publisher__source">
+          {content.publisherEvidenceLabel}:{" "}
+          <a href={result.publisher_evidence_url} rel="noopener noreferrer nofollow" target="_blank">
+            {result.publisher_evidence_url}
+          </a>
+        </p>
+      )}
+    </section>
+  );
+}
+
+/* ---------- Result (two-column results grid) ---------- */
+
 export function ResultView({
   result,
   cooldown,
@@ -238,97 +400,68 @@ export function ResultView({
   cooldown: State["cooldown"];
   onRescan: () => void;
 }) {
+  const source = result.publisher_domain ?? "";
   return (
-    <section className="result" aria-label={content.scoresTitle}>
-      <h2>{content.scoresTitle}</h2>
-      {result.scanned_at && <Timestamp iso={result.scanned_at} label={content.scannedAtLabel} />}
-      <p className="disclaimer">{content.disclaimer}</p>
-      {result.content_changed && (
-        <p role="status" className="content-changed">
-          {content.contentChanged}
-        </p>
-      )}
+    <div className="results">
+      <div className="col col--left">
+        <section className="section">
+          <h2 className="label">{content.analysisResultLabel}</h2>
+          {result.title && <h1 className="result-title">{result.title}</h1>}
+          <p className="meta">
+            {source && <span>{source}</span>}
+            {result.category && (
+              <>
+                <i aria-hidden="true" />
+                <span>{result.category}</span>
+              </>
+            )}
+            {result.scanned_at && (
+              <>
+                <i aria-hidden="true" />
+                <span>
+                  <time dateTime={result.scanned_at}>{formatTimestamp(result.scanned_at)}</time>
+                </span>
+              </>
+            )}
+          </p>
+        </section>
 
-      {result.category && (
-        <p>
-          <strong>{content.categoryLabel}:</strong> {result.category}
-        </p>
-      )}
-      {typeof result.misinformation_level === "number" && (
-        <ScoreBar
-          label={content.misinformationLabel}
-          value={result.misinformation_level}
-          explanation={content.scoreExplanations.misinformation}
-        />
-      )}
-      {typeof result.manipulation_level === "number" && (
-        <ScoreBar
-          label={content.manipulationLabel}
-          value={result.manipulation_level}
-          explanation={content.scoreExplanations.manipulation}
-        />
-      )}
-      <p className="bias">
-        <strong>{content.biasLabel}:</strong>{" "}
-        {result.bias_applicable && result.bias_value !== null && result.bias_value !== undefined
-          ? content.biasLabels[String(result.bias_value)] ?? String(result.bias_value)
-          : content.biasNotApplicable}
-      </p>
-      <p className="score-explanation">{content.scoreExplanations.bias}</p>
+        <section className="section section--metrics" aria-label={content.scoresTitle}>
+          <div className="metrics">
+            {typeof result.misinformation_level === "number" && (
+              <Metric label={content.misinformationLabel} value={result.misinformation_level} />
+            )}
+            {typeof result.manipulation_level === "number" && (
+              <Metric label={content.manipulationLabel} value={result.manipulation_level} />
+            )}
+            <div className="metric metric--tone">
+              <Icon name="person" />
+              <div>
+                <h3 className="label label--sm">{content.politicalToneTitle}</h3>
+                <strong>{toneLabel(result.bias_value, result.bias_applicable)}</strong>
+              </div>
+            </div>
+          </div>
+        </section>
 
-      {result.rationale && <Rationale text={result.rationale} />}
+        {result.rationale && <KeyFindings text={result.rationale} />}
+        <SourcesList sources={result.sources ?? []} />
 
-      {(result.publisher_description ||
-        (result.publisher_leaning && result.publisher_leaning !== "unknown")) && (
-        <aside className="publisher" aria-label={content.publisherReputationTitle}>
-          <h3>{content.publisherReputationTitle}</h3>
-          {result.publisher_description && (
-            <p className="publisher-description">{result.publisher_description}</p>
-          )}
-          {result.publisher_leaning !== "unknown" && (
-            <p className="publisher-leaning">
-              <strong>{content.publisherLeaningLabel}:</strong> {result.publisher_leaning}
-            </p>
-          )}
-          {result.publisher_evidence_url && (
-            <p className="publisher-evidence">
-              <a
-                href={result.publisher_evidence_url}
-                rel="noopener noreferrer nofollow"
-                target="_blank"
-              >
-                {content.publisherEvidenceLabel}
-              </a>
-            </p>
-          )}
-        </aside>
-      )}
+        <p className="disclaimer">{content.disclaimer}</p>
+        {result.content_changed && <p className="content-changed">{content.contentChanged}</p>}
+        {cooldown && <RescanButton cooldown={cooldown} onRescan={onRescan} />}
+      </div>
 
-      {result.sources && result.sources.length > 0 && (
-        <div className="sources">
-          <h3>{content.sourcesTitle}</h3>
-          <ol>
-            {result.sources.map((s) => (
-              <li key={s.url}>
-                <a href={s.url} rel="noopener noreferrer nofollow" target="_blank">
-                  {s.url}
-                </a>{" "}
-                <span className="source-role">[{s.role}]</span>
-                {s.fetch_status !== "fetched" && (
-                  <span className="source-role"> ({s.fetch_status})</span>
-                )}
-              </li>
-            ))}
-          </ol>
-        </div>
-      )}
-
-      {cooldown && <RescanButton cooldown={cooldown} onRescan={onRescan} />}
-    </section>
+      <div className="col col--right">
+        <PublisherCard result={result} />
+        <ToneScale biasValue={result.bias_value} biasApplicable={result.bias_applicable} />
+      </div>
+    </div>
   );
 }
 
-/** Rejection panel: safe reason and last attempt time, no fabricated scores. */
+/* ---------- Rejection panel ---------- */
+
 export function RejectionPanel({
   result,
   cooldown,
@@ -339,11 +472,11 @@ export function RejectionPanel({
   onRescan: () => void;
 }) {
   return (
-    <section className="rejection" aria-label={content.rejectionTitle}>
+    <section className="panel" aria-label={content.rejectionTitle}>
       <h2>{content.rejectionTitle}</h2>
-      {result.rejection_message && <p className="rejection-message">{result.rejection_message}</p>}
+      {result.rejection_message && <p>{result.rejection_message}</p>}
       {result.attempted_at && <Timestamp iso={result.attempted_at} label={content.attemptedAtLabel} />}
-      <p className="rejection-explain">{content.rejectionExplain}</p>
+      <p>{content.rejectionExplain}</p>
       {cooldown && <RescanButton cooldown={cooldown} onRescan={onRescan} />}
     </section>
   );

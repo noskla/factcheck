@@ -1,9 +1,14 @@
 // All user-facing copy lives in this one content module.
 
 export const content = {
+  // Brand / sidebar (Nexora design).
   appTitle: "factcheck",
-  appSubtitle: "Evidence-based assessment with traceable sources — not a claim of absolute truth.",
-  formLabel: "Article URL",
+  appTagline: "FACT CHECKS. REAL CONTEXT.",
+  sidebarFoot: "Better information for a clearer world.",
+  navLabel: "Main",
+  navAnalyze: "Analyze article",
+
+  formLabel: "Paste article URL",
   formPlaceholder: "https://example.com/article",
   submitButton: "Analyze article",
   submittingButton: "Submitting…",
@@ -27,25 +32,40 @@ export const content = {
   failedTitle: "Analysis failed",
   failedBody: "An infrastructure error occurred. This is not stored as a rejection; you can submit the URL again.",
 
-  progressLabel: "Analysis progress",
-  phaseLabels: {
-    validating: "Validating URL",
-    checking_reputation: "Checking domain reputation",
-    checking_access_policy: "Checking access policy",
-    classifying_page: "Classifying page",
-    searching: "Searching for evidence",
-    analyzing_sources: "Analyzing sources",
-    synthesizing: "Synthesizing assessment",
-    completed: "Completed",
-    rejected: "Rejected",
-    blocked: "Blocked",
-    failed: "Failed",
+  // Section labels (Nexora design).
+  analysisResultLabel: "Analysis result",
+  keyFindingsTitle: "Key findings",
+  politicalToneTitle: "Political tone",
+  scoresTitle: "Scores",
+  sourcesTitle: "Sources",
+  publisherReputationTitle: "Publisher reputation",
+  publisherLeaningLabel: "Political leaning",
+  publisherEvidenceLabel: "Source of this description",
+  neutralLabel: "Neutral",
+  neutralHint: "Not on the left–right scale",
+
+  // Score metric labels.
+  misinformationLabel: "Misinformation risk",
+  manipulationLabel: "Manipulation signals",
+  biasLabel: "Political tone",
+  biasLabels: {
+    "-2": "Far-left",
+    "-1": "Left",
+    "0": "Center",
+    "1": "Right",
+    "2": "Far-right",
   } as Record<string, string>,
 
-  // Ordered analysis steps rendered as a vertical stepper. Steps appear as they
-  // are reached (progressive reveal): completed steps show a checkmark and the
-  // current step shows a spinner, like Mistral/ChatGPT. Keys match the backend
-  // progress-event `phase` values and are ordered as the pipeline emits them.
+  scoreExplanations: {
+    bias: "Interpretive metadata about article tone, not proof of truth or falsity.",
+  },
+
+  rationaleShowMore: "Show more",
+  rationaleShowLess: "Show less",
+
+  contentChanged: "The article content changed since the previous scan.",
+
+  progressLabel: "Analysis progress",
   progressSteps: [
     { key: "validating", label: "Validating URL" },
     { key: "checking_reputation", label: "Checking domain reputation" },
@@ -55,40 +75,8 @@ export const content = {
     { key: "analyzing_sources", label: "Analyzing sources" },
     { key: "synthesizing", label: "Synthesizing assessment" },
   ] as ReadonlyArray<{ key: string; label: string }>,
-
   progressStepDone: "completed",
   progressStepActive: "in progress",
-
-  sourcesTitle: "Evidence sources",
-  publisherReputationTitle: "Publisher reputation",
-  publisherLeaningLabel: "Political leaning",
-  publisherEvidenceLabel: "Source of this description",
-  contentChanged: "The article content changed since the previous scan.",
-
-  scoresTitle: "Assessment",
-  rationaleTitle: "Why this assessment",
-  rationaleShowMore: "Show more",
-  rationaleShowLess: "Show less",
-  misinformationLabel: "Misinformation level",
-  manipulationLabel: "Manipulation level",
-  biasLabel: "Political tone",
-  biasNotApplicable: "Not politically applicable",
-  biasLabels: {
-    "-2": "Far left",
-    "-1": "Left",
-    "0": "Center",
-    "1": "Right",
-    "2": "Far right",
-  } as Record<string, string>,
-  categoryLabel: "Category",
-
-  scoreExplanations: {
-    misinformation:
-      "Severity and support for false, unsupported, partially true, or decontextualized claims (0–100).",
-    manipulation:
-      "Deceptive framing, selective omission, emotional manipulation, or manipulated media (0–100).",
-    bias: "Interpretive metadata about article tone, not proof of truth or falsity.",
-  },
 
   idleHint: "Paste an article URL to receive a cached result or start a new analysis.",
   errorGeneric: "Something went wrong. Please try again.",
