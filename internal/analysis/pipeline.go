@@ -57,11 +57,6 @@ type Pipeline struct {
 	// actually be read before a verdict is produced. Zero uses the production
 	// default MinReadSourcesForVerdict; tests may inject a lower value.
 	MinReadSources int
-	// AllowUnknownReputation is a DEVELOPMENT-ONLY escape hatch for when no
-	// reputation provider (urlscan.io) is configured. When true, an unknown
-	// verdict proceeds with a prominent warning log instead of failing
-	// closed. Production must leave this false (the PLAN.md default).
-	AllowUnknownReputation bool
 }
 
 // EventSink receives progress events for WebSocket broadcast and persistence.
@@ -182,13 +177,18 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		return nil
 	}
 
-	// Reputation gate: lookup before first target contact. Unknown fails closed.
+	// Reputation gate: lookup before first target contact. Only an explicit
+	// malicious verdict blocks; unknown (absent data, errors, rate limits)
+	// proceeds with a prominent warning — see PLAN.md §5.2.
 	emit("checking_reputation", map[string]any{"host": host})
 	if domain.ReputationVerdict == "" || domain.ReputationVerdict == "unknown" ||
 		domain.ReputationCheckedAt == nil || clock.Now().Sub(*domain.ReputationCheckedAt) > 24*time.Hour {
 		res, err := p.Reputation.Lookup(ctx, host)
 		if err != nil {
-			// Lookup errors are unknown, not safe: fail closed.
+			// Lookup errors are unknown, not safe. Never log raw provider
+			// errors (they may embed sensitive query strings).
+			logger.Warn("reputation lookup failed — treating verdict as unknown",
+				"host", host, "analysis_id", a.ID)
 			res = reputation.LookupResult{Verdict: reputation.VerdictUnknown}
 		}
 		if uerr := storage.UpdateDomainReputation(ctx, p.DB, domain.ID, string(res.Verdict), res.Score, clock.Now()); uerr != nil {
@@ -204,20 +204,12 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		emit("blocked", map[string]any{"reason": "reputation_unsafe"})
 		return nil
 	case reputation.VerdictUnknown:
-		if !p.AllowUnknownReputation {
-			// Fail closed for automatic fetching when reputation is unknown.
-			if uerr := storage.SetAnalysisBlocked(ctx, p.DB, a.ID, "reputation_unknown"); uerr != nil {
-				return uerr
-			}
-			emit("blocked", map[string]any{"reason": "reputation_unknown"})
-			return nil
-		}
-		// DEVELOPMENT ONLY: no reputation provider configured. Proceed with a
-		// prominent warning on every fetch, per the explicit dev fail-open
-		// decision. Never enable this in production.
-		logger.Warn("SECURITY WARNING: dev fail-open — fetching with UNKNOWN domain reputation (no urlscan.io configured); do not use in production",
+		// Block-only-malicious policy (PLAN.md §5.2): urlscan.io has no scans
+		// for most small sites, and absent data is not evidence of
+		// maliciousness. Proceed with a prominent warning on every fetch.
+		logger.Warn("domain reputation unknown — proceeding with warning (no malicious verdict)",
 			"host", host, "analysis_id", a.ID)
-		emit("checking_reputation", map[string]any{"host": host, "warning": "reputation_unknown_dev_fail_open"})
+		emit("checking_reputation", map[string]any{"host": host, "warning": "reputation_unknown"})
 	}
 
 	// Consent state: denied domains never proceed.

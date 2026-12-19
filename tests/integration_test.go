@@ -633,44 +633,65 @@ func TestIntegration_DeniedDomainZeroCalls(t *testing.T) {
 	}
 }
 
-func TestIntegration_ReputationUnknownFailsClosed(t *testing.T) {
-	h := newHarness(t)
-	ctx := context.Background()
-	url := "https://unknown-host.example.com/a"
-	h.fetcher.setDoc(url, 200, "text/html", articleBody)
-	h.reputation.ForceVerdict = reputation.VerdictUnknown
-
-	resp, _ := h.submit(ctx, url)
-	done := h.runNextJob(ctx)
-	if done.Status != "blocked" {
-		t.Fatalf("unknown reputation must fail closed: status=%q, want blocked", done.Status)
-	}
-	if h.fetcher.totalCalls() != 0 {
-		t.Fatal("unknown reputation must block before any target fetch")
-	}
-	if h.llm.Calls != 0 {
-		t.Fatal("blocked analysis must not call Mistral")
-	}
-	_ = resp
-}
-
-func TestIntegration_DevFailOpenReputationProceedsWithWarning(t *testing.T) {
+func TestIntegration_ReputationUnknownProceedsWithWarning(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	url := "https://unknown-host.example.com/a"
 	h.fetcher.setDoc(url, 200, "text/html", articleBody)
 	h.programEvidence(3)
+	// Block-only-malicious policy (PLAN.md §5.2): absent data is unknown,
+	// not safe — but unknown proceeds with a warning; only malicious blocks.
 	h.reputation.ForceVerdict = reputation.VerdictUnknown
-	// Development-only escape hatch, explicitly enabled for this test.
-	h.pipeline.AllowUnknownReputation = true
 
 	resp, _ := h.submit(ctx, url)
 	done := h.runNextJob(ctx)
 	if done.Status != "succeeded" {
-		t.Fatalf("dev fail-open must proceed on unknown reputation: status=%q", done.Status)
+		t.Fatalf("unknown reputation must proceed with a warning: status=%q", done.Status)
 	}
 	if h.fetcher.totalCalls() == 0 {
-		t.Fatal("dev fail-open should have fetched the target")
+		t.Fatal("unknown reputation should have fetched the target")
+	}
+	_ = resp
+}
+
+func TestIntegration_ReputationLookupErrorProceedsWithWarning(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://error-host.example.com/a"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	h.programEvidence(3)
+	// Provider errors (rate limits, outages) map to unknown, which proceeds
+	// with a warning under the block-only-malicious policy.
+	h.reputation.Err = errors.New("urlscan: transient HTTP 429")
+
+	resp, _ := h.submit(ctx, url)
+	done := h.runNextJob(ctx)
+	if done.Status != "succeeded" {
+		t.Fatalf("lookup error must proceed with a warning: status=%q", done.Status)
+	}
+	if h.fetcher.totalCalls() == 0 {
+		t.Fatal("lookup error should have fetched the target")
+	}
+	_ = resp
+}
+
+func TestIntegration_ReputationUnsafeBlocks(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	url := "https://unsafe-host.example.com/a"
+	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	h.reputation.ForceVerdict = reputation.VerdictUnsafe
+
+	resp, _ := h.submit(ctx, url)
+	done := h.runNextJob(ctx)
+	if done.Status != "blocked" {
+		t.Fatalf("malicious verdict must block: status=%q, want blocked", done.Status)
+	}
+	if h.fetcher.totalCalls() != 0 {
+		t.Fatal("malicious verdict must block before any target fetch")
+	}
+	if h.llm.Calls != 0 {
+		t.Fatal("blocked analysis must not call Mistral")
 	}
 	_ = resp
 }

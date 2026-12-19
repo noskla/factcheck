@@ -200,7 +200,7 @@ A regex alone is not a SSRF defense. The Go fetcher must implement all of the fo
 - Perform a server-side lookup before the first target contact for each unapproved domain.
 - Store the provider, verdict, score where available, response metadata, and check timestamp.
 - Treat lookup errors, rate limits, and absent data as **unknown**, not safe.
-- Recommended default: fail closed for automatic fetching when reputation is unknown or unacceptable, with an audited manual-review path.
+- **Policy (product decision, 2026-12-19; see docs/adr/0004):** only an explicit malicious/unsafe verdict blocks automatic fetching (`reputation_unsafe`). Unknown reputation — absent data, lookup errors, or rate limits — proceeds with a prominent server-side warning on every fetch, because urlscan.io has no scans for most small sites and absent data is not evidence of maliciousness. An audited manual-review path remains required for unsafe verdicts.
 - Cache positive reputation only for a defined TTL. Recheck after expiry or when the security policy version changes.
 - Never expose the urlscan.io API key to the browser.
 

@@ -14,12 +14,17 @@ type FakeLookup struct {
 	Calls int
 	// ForceVerdict overrides host-based behavior when set.
 	ForceVerdict Verdict
+	// Err, when set, makes every lookup fail (exercises the error path).
+	Err error
 }
 
 func (f *FakeLookup) Lookup(ctx context.Context, host string) (LookupResult, error) {
 	f.Mu.Lock()
 	defer f.Mu.Unlock()
 	f.Calls++
+	if f.Err != nil {
+		return LookupResult{Verdict: VerdictUnknown}, f.Err
+	}
 	if f.ForceVerdict != "" {
 		return LookupResult{Verdict: f.ForceVerdict}, nil
 	}

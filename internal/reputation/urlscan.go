@@ -116,13 +116,12 @@ func (p *UrlscanProvider) Lookup(ctx context.Context, host string) (LookupResult
 	return LookupResult{Verdict: VerdictSafe, Score: &worstScore}, nil
 }
 
-// DevFailOpenLookup is used ONLY in local development when no urlscan.io key
-// is configured. It reports VerdictUnknown; the pipeline's AllowUnknown
-// policy decides whether to proceed, and logs a prominent warning on every
-// fetch. It must never be wired in production.
-type DevFailOpenLookup struct{}
+// NoopLookup is used when no urlscan.io key is configured. It reports
+// VerdictUnknown for every host; under the block-only-malicious policy
+// (PLAN.md §5.2) unknown verdicts proceed with a prominent warning.
+type NoopLookup struct{}
 
-func (DevFailOpenLookup) Lookup(ctx context.Context, host string) (LookupResult, error) {
+func (NoopLookup) Lookup(ctx context.Context, host string) (LookupResult, error) {
 	return LookupResult{Verdict: VerdictUnknown}, nil
 }
 

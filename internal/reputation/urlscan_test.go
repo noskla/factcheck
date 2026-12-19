@@ -96,13 +96,13 @@ func TestUrlscanErrorsAreUnknown(t *testing.T) {
 	}
 }
 
-func TestDevFailOpenLookupReturnsUnknown(t *testing.T) {
-	res, err := (DevFailOpenLookup{}).Lookup(context.Background(), "anything.example.com")
+func TestNoopLookupReturnsUnknown(t *testing.T) {
+	res, err := (NoopLookup{}).Lookup(context.Background(), "anything.example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Verdict != VerdictUnknown {
-		t.Fatalf("dev fail-open lookup must report unknown, got %q", res.Verdict)
+		t.Fatalf("noop lookup must report unknown, got %q", res.Verdict)
 	}
 }
 

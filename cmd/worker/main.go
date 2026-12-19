@@ -66,7 +66,6 @@ func main() {
 	var pubProvider reputation.PublisherProvider
 	var searchProvider search.Provider
 	var llmProvider llm.Provider
-	allowUnknownReputation := false
 	if useFakes {
 		repProvider = &reputation.FakeLookup{}
 		pubProvider = &reputation.FakePublisher{}
@@ -93,12 +92,11 @@ func main() {
 			}
 			logger.Info("using urlscan.io reputation lookups")
 		} else {
-			// DEVELOPMENT ONLY fail-open, per explicit decision: no
-			// reputation provider is configured, so unknown verdicts proceed
-			// with a warning on every fetch. Never deploy this way.
-			repProvider = reputation.DevFailOpenLookup{}
-			allowUnknownReputation = true
-			logger.Warn("SECURITY WARNING: URLSCAN_IO_API_KEY is not set; dev fail-open reputation is ENABLED. Do not use in production.")
+			// No reputation provider configured: every lookup reports
+			// unknown, which proceeds with a warning under the
+			// block-only-malicious policy (PLAN.md §5.2).
+			repProvider = reputation.NoopLookup{}
+			logger.Warn("URLSCAN_IO_API_KEY is not set; domain reputation lookups are DISABLED (unknown verdicts proceed with a warning). Set the key to enable urlscan.io checks.")
 		}
 		logger.Info("using real providers (Mistral + Staan.AI)")
 	}
@@ -124,16 +122,15 @@ func main() {
 
 	hub := ws.NewHub(db)
 	pipeline := &analysis.Pipeline{
-		DB:                     db,
-		Fetcher:                fetcherInstance,
-		Reputation:             repProvider,
-		Publisher:              pubProvider,
-		Search:                 searchProvider,
-		LLM:                    llmProvider,
-		Clock:                  analysis.NewRealClock(),
-		Logger:                 logger,
-		MaxLLMAttempts:         3,
-		AllowUnknownReputation: allowUnknownReputation,
+		DB:             db,
+		Fetcher:        fetcherInstance,
+		Reputation:     repProvider,
+		Publisher:      pubProvider,
+		Search:         searchProvider,
+		LLM:            llmProvider,
+		Clock:          analysis.NewRealClock(),
+		Logger:         logger,
+		MaxLLMAttempts: 3,
 	}
 
 	logger.Info("worker started", "poll_interval", pollInterval)
