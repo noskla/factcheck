@@ -1,9 +1,9 @@
 package analysis
 
 import (
+	neturl "net/url"
 	"strings"
 	"testing"
-	neturl "net/url"
 	"unicode/utf8"
 )
 
