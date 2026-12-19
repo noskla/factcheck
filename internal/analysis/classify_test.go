@@ -45,6 +45,40 @@ func TestClassifyPage(t *testing.T) {
 		{name: "too little text rejected", doc: doc(200, "text/html", `<html><body><article>hi</article></body></html>`), wantReason: ReasonUnprocessable},
 		{name: "login page not article", doc: doc(200, "text/html", `<html><head><title>Login</title></head><body>`+strings.Repeat("sign in ", 60)+`</body></html>`), wantReason: ReasonNotAnArticle},
 		{name: "pdf not article", doc: doc(200, "application/pdf", "%PDF-1.4 binary"), wantReason: ReasonNotAnArticle},
+		// Declared page-type verification: a text-heavy feed must be
+		// rejected even when its prose volume passes the thresholds.
+		{name: "og:type website feed rejected despite prose", doc: doc(200, "text/html", `<html><head>`+
+			`<meta property="og:type" content="website">`+
+			`<script type="application/ld+json">{"@type":"WebSite","name":"Feed"}</script>`+
+			`</head><body>`+strings.Repeat("User post text with substantial content. ", 40)+`</body></html>`), wantReason: ReasonNotAnArticle},
+		{name: "og:type website attribute order variant rejected", doc: doc(200, "text/html", `<html><head>`+
+			`<meta content="website" property="og:type">`+
+			`</head><body>`+strings.Repeat("Feed entry text with substantial content. ", 40)+`</body></html>`), wantReason: ReasonNotAnArticle},
+		{name: "JSON-LD ItemList rejected", doc: doc(200, "text/html", `<html><head>`+
+			`<script type="application/ld+json">{"@type":"ItemList","itemListElement":[]}</script>`+
+			`</head><body>`+strings.Repeat("Listing entry text with substantial content. ", 40)+`</body></html>`), wantReason: ReasonNotAnArticle},
+		{name: "og:type article accepted", doc: doc(200, "text/html", `<html><head>`+
+			`<meta property="og:type" content="article">`+
+			`</head><body><article>`+strings.Repeat("Real article text with verified facts. ", 40)+`</article></body></html>`), wantArticle: true},
+		// Regression: article-ish declarations win over og:type=website.
+		// Wikipedia articles declare og:type=website next to JSON-LD Article.
+		{name: "wikipedia-style og website plus JSON-LD Article accepted", doc: doc(200, "text/html", `<html><head>`+
+			`<meta property="og:type" content="website">`+
+			`<script type="application/ld+json">{"@type":"Article","headline":"Euronews"}</script>`+
+			`</head><body>`+strings.Repeat("Encyclopedic article text with verified facts. ", 40)+`</body></html>`), wantArticle: true},
+		{name: "og website plus JSON-LD NewsArticle accepted", doc: doc(200, "text/html", `<html><head>`+
+			`<meta property="og:type" content="website">`+
+			`<script type="application/ld+json">{"@type":"NewsArticle","headline":"Link"}</script>`+
+			`</head><body>`+strings.Repeat("Link page text with substantial content. ", 40)+`</body></html>`), wantArticle: true},
+		{name: "JSON-LD array type with Article accepted", doc: doc(200, "text/html", `<html><head>`+
+			`<meta property="og:type" content="website">`+
+			`<script type="application/ld+json">{"@type":["Article","NewsArticle"]}</script>`+
+			`</head><body>`+strings.Repeat("Article text with verified facts. ", 40)+`</body></html>`), wantArticle: true},
+		// Regression: publisher/person markup alone must not reject articles.
+		{name: "Organization JSON-LD alone does not reject", doc: doc(200, "text/html", `<html><head>`+
+			`<script type="application/ld+json">{"@type":"Organization","name":"Publisher"}</script>`+
+			`</head><body><article>`+strings.Repeat("Real article text with verified facts. ", 40)+`</article></body></html>`), wantArticle: true},
+		{name: "no declarations leaves heuristics in charge", doc: doc(200, "text/html", longArticle), wantArticle: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
