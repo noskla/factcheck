@@ -183,8 +183,25 @@ func newHarness(t *testing.T) *harness {
 		DB: db, Fetcher: f, Reputation: rep, Publisher: pub,
 		Search: searchProvider, LLM: llmProvider, Clock: clock,
 		MaxLLMAttempts: 3,
+		// Tests inject a low evidence minimum so each test stays focused on
+		// its own subject; the dedicated insufficient-evidence gate tests
+		// exercise the production default (analysis.MinReadSourcesForVerdict).
+		MinReadSources: 3,
 	}
 	return h
+}
+
+// programEvidence programs n distinct-bodied evidence documents (matching the
+// fake search provider's candidate URLs) and points the fake search at them.
+// Distinct bodies matter: identical bodies are content-deduped as mirrors and
+// never count as read independent sources.
+func (h *harness) programEvidence(n int) {
+	h.search.Count = n
+	for i := 0; i < n; i++ {
+		body := fmt.Sprintf(`<html><head><title>Evidence %d</title></head><body><article>%s</article></body></html>`,
+			i, strings.Repeat(fmt.Sprintf("Unique evidence report number %d with verified facts. ", i), 12))
+		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", body)
+	}
 }
 
 // runNextJob claims and runs one queued job through the pipeline.
@@ -244,9 +261,7 @@ func TestIntegration_SubmitQueueRunSucceedThenCacheHit(t *testing.T) {
 	ctx := context.Background()
 	url := "https://news.example.com/article/1"
 	h.fetcher.setDoc(url, 200, "text/html", articleBody)
-	for i := 0; i < 3; i++ {
-		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
-	}
+	h.programEvidence(3)
 
 	// First submission: queued, 202.
 	resp, code := h.submit(ctx, url)
@@ -397,6 +412,7 @@ func TestIntegration_InfrastructureFailureNotNegativeCached(t *testing.T) {
 	ctx := context.Background()
 	url := "https://news.example.com/article/2"
 	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	h.programEvidence(3)     // enough read sources to pass the evidence gate and reach the LLM
 	h.llm.Mode = "malformed" // provider keeps returning garbage
 
 	resp, code := h.submit(ctx, url)
@@ -427,9 +443,7 @@ func TestIntegration_RescanCooldownEnforcement(t *testing.T) {
 	ctx := context.Background()
 	url := "https://news.example.com/article/3"
 	h.fetcher.setDoc(url, 200, "text/html", articleBody)
-	for i := 0; i < 3; i++ {
-		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
-	}
+	h.programEvidence(3)
 
 	resp, _ := h.submit(ctx, url)
 	done := h.runNextJob(ctx)
@@ -522,9 +536,7 @@ func TestIntegration_RescanSupersedesRejectionPreservingHistory(t *testing.T) {
 	// At cooldown: eligible. The page now loads fine (paywall removed).
 	h.clock.Set(availableAt)
 	h.fetcher.setDoc(url, 200, "text/html", articleBody)
-	for i := 0; i < 3; i++ {
-		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
-	}
+	h.programEvidence(3)
 	_, code2, err2 := h.service.Reanalyze(ctx, resp.AnalysisID, "sub")
 	if err2 != nil || code2 != 202 {
 		t.Fatalf("eligible rescan: code=%d err=%v", code2, err2)
@@ -647,9 +659,7 @@ func TestIntegration_DevFailOpenReputationProceedsWithWarning(t *testing.T) {
 	ctx := context.Background()
 	url := "https://unknown-host.example.com/a"
 	h.fetcher.setDoc(url, 200, "text/html", articleBody)
-	for i := 0; i < 3; i++ {
-		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
-	}
+	h.programEvidence(3)
 	h.reputation.ForceVerdict = reputation.VerdictUnknown
 	// Development-only escape hatch, explicitly enabled for this test.
 	h.pipeline.AllowUnknownReputation = true
@@ -714,6 +724,7 @@ func TestIntegration_WorkerRestartRecoversStaleJob(t *testing.T) {
 	ctx := context.Background()
 	url := "https://news.example.com/article/restart"
 	h.fetcher.setDoc(url, 200, "text/html", articleBody)
+	h.programEvidence(3)
 
 	resp, _ := h.submit(ctx, url)
 	// Claim but never finish (simulated crash).
@@ -748,9 +759,7 @@ func TestIntegration_EventsSequenced(t *testing.T) {
 	ctx := context.Background()
 	url := "https://news.example.com/article/events"
 	h.fetcher.setDoc(url, 200, "text/html", articleBody)
-	for i := 0; i < 3; i++ {
-		h.fetcher.setDoc(fmt.Sprintf("https://evidence-%d.example.org/article/%d", i, i), 200, "text/html", articleBody)
-	}
+	h.programEvidence(3)
 
 	resp, _ := h.submit(ctx, url)
 	h.runNextJob(ctx)
@@ -922,7 +931,12 @@ func TestIntegration_ContentDedupSkipsMirrors(t *testing.T) {
 		`<html><head><title>Beta</title></head><body><article>`+
 			strings.Repeat("Distinct beta reporting with verified facts and context. ", 12)+
 			`</article></body></html>`)
-	h.search.Count = 4
+	// evidence-4 is a third distinct body so the read-source minimum is met.
+	h.fetcher.setDoc("https://evidence-4.example.org/article/4", 200, "text/html",
+		`<html><head><title>Gamma</title></head><body><article>`+
+			strings.Repeat("Distinct gamma reporting with verified facts and context. ", 12)+
+			`</article></body></html>`)
+	h.search.Count = 5
 
 	h.submit(ctx, url)
 	done := h.runNextJob(ctx)
@@ -945,10 +959,10 @@ func TestIntegration_ContentDedupSkipsMirrors(t *testing.T) {
 		}
 		seen[*s.ContentHash] = s.CanonicalURL
 	}
-	// article + evidence-1 + evidence-3 are distinct; evidence-0 (mirror) and
-	// evidence-2 (duplicate of evidence-1) are dropped.
-	if len(seen) != 3 {
-		t.Fatalf("distinct fetched sources = %d, want 3 (article + 2 unique)", len(seen))
+	// article + evidence-1 + evidence-3 + evidence-4 are distinct; evidence-0
+	// (mirror) and evidence-2 (duplicate of evidence-1) are dropped.
+	if len(seen) != 4 {
+		t.Fatalf("distinct fetched sources = %d, want 4 (article + 3 unique)", len(seen))
 	}
 }
 
@@ -959,6 +973,7 @@ func TestIntegration_PublisherResearchCachedPerDomain(t *testing.T) {
 	url2 := "https://news.example.com/article/pub2" // same domain, different article
 	h.fetcher.setDoc(url1, 200, "text/html", articleBody)
 	h.fetcher.setDoc(url2, 200, "text/html", articleBody)
+	h.programEvidence(3)
 
 	// First analysis on the domain researches the publisher exactly once.
 	h.submit(ctx, url1)
@@ -1004,4 +1019,58 @@ func TestIntegration_PublisherResearchCachedPerDomain(t *testing.T) {
 	if h.publisher.Calls != 1 {
 		t.Fatalf("publisher re-researched on same domain: calls = %d, want 1", h.publisher.Calls)
 	}
+}
+
+// TestIntegration_InsufficientEvidenceGate exercises the production default
+// minimum (pipeline field unset → analysis.MinReadSourcesForVerdict): too few
+// read sources rejects as insufficient_evidence and is negative-cached, while
+// enough read sources succeeds.
+func TestIntegration_InsufficientEvidenceGate(t *testing.T) {
+	t.Run("too few read sources rejects", func(t *testing.T) {
+		h := newHarness(t)
+		h.pipeline.MinReadSources = 0 // production default: MinReadSourcesForVerdict
+		ctx := context.Background()
+		url := "https://news.example.com/article/gate-few"
+		h.fetcher.setDoc(url, 200, "text/html", articleBody)
+		h.programEvidence(3) // far below the production minimum
+
+		_, _ = h.submit(ctx, url)
+		done := h.runNextJob(ctx)
+		if done.Status != "rejected" {
+			t.Fatalf("status = %q, want rejected", done.Status)
+		}
+		if done.RejectionReason == nil || *done.RejectionReason != analysis.ReasonInsufficientEvidence {
+			t.Fatalf("reason = %v, want %q", done.RejectionReason, analysis.ReasonInsufficientEvidence)
+		}
+		wantDetail := fmt.Sprintf("read 3 independent sources, minimum %d required", analysis.MinReadSourcesForVerdict)
+		if done.RejectionDetail == nil || *done.RejectionDetail != wantDetail {
+			t.Fatalf("detail = %v, want %q", done.RejectionDetail, wantDetail)
+		}
+		if h.llm.Calls != 0 {
+			t.Fatal("Mistral must not be called when evidence is insufficient")
+		}
+		// Negative-cached: resubmission returns the stored rejection.
+		resp2, code2 := h.submit(ctx, url)
+		if code2 != 200 || resp2.Status != "cached_rejection" {
+			t.Fatalf("resubmit: code=%d status=%q, want 200 cached_rejection", code2, resp2.Status)
+		}
+		if resp2.RejectionReason == nil || *resp2.RejectionReason != analysis.ReasonInsufficientEvidence {
+			t.Fatalf("cached reason = %v", resp2.RejectionReason)
+		}
+	})
+
+	t.Run("enough read sources succeeds", func(t *testing.T) {
+		h := newHarness(t)
+		h.pipeline.MinReadSources = 0 // production default
+		ctx := context.Background()
+		url := "https://news.example.com/article/gate-enough"
+		h.fetcher.setDoc(url, 200, "text/html", articleBody)
+		h.programEvidence(analysis.MinReadSourcesForVerdict) // exactly the minimum
+
+		_, _ = h.submit(ctx, url)
+		done := h.runNextJob(ctx)
+		if done.Status != "succeeded" {
+			t.Fatalf("status = %q, want succeeded (detail=%v)", done.Status, done.RejectionDetail)
+		}
+	})
 }

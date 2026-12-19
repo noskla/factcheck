@@ -53,6 +53,10 @@ type Pipeline struct {
 	Logger     *slog.Logger
 	// MaxLLMAttempts bounds retries for transient API/formatting failures.
 	MaxLLMAttempts int
+	// MinReadSources is the minimum number of independent sources that must
+	// actually be read before a verdict is produced. Zero uses the production
+	// default MinReadSourcesForVerdict; tests may inject a lower value.
+	MinReadSources int
 	// AllowUnknownReputation is a DEVELOPMENT-ONLY escape hatch for when no
 	// reputation provider (urlscan.io) is configured. When true, an unknown
 	// verdict proceeds with a prominent warning log instead of failing
@@ -282,14 +286,42 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		}
 	}
 
-	// Gather evidence: search the article's TOPIC (title + leading content),
-	// filter to independent relevant articles, deduplicate, and cap.
-	emit("searching", map[string]any{})
-	query := buildSearchQuery(classification.Title, classification.Text)
-	candidates, err := p.Search.Search(ctx, query, analysisSourceSearchLimit())
-	if err != nil {
-		return fail(&infraError{fmt.Errorf("search: %w", err)})
+	// Gather evidence: search the article's TOPIC from several complementary
+	// angles — a single query caps out at the provider's per-query result
+	// limit (Staan returns at most 10), so multiple angles are what allow
+	// thorough research. Merge, filter to independent relevant candidates,
+	// deduplicate, and cap.
+	queries := buildSearchQueries(classification.Title, classification.Text)
+	if len(queries) == 0 {
+		return fail(&infraError{fmt.Errorf("no search query could be built for analysis %s", a.ID)})
 	}
+	emit("searching", map[string]any{"queries": len(queries)})
+	var candidates []search.Candidate
+	seenCandidate := map[string]bool{}
+	var searchErrs []error
+	for _, q := range queries {
+		cs, err := p.Search.Search(ctx, q, analysisSourceSearchLimit())
+		if err != nil {
+			searchErrs = append(searchErrs, err)
+			continue // one failed angle must not sink the others
+		}
+		for _, c := range cs {
+			key := candidateKey(c.URL)
+			if seenCandidate[key] {
+				continue
+			}
+			seenCandidate[key] = true
+			candidates = append(candidates, c)
+		}
+		if len(candidates) >= analysisSourceSearchLimit() {
+			candidates = candidates[:analysisSourceSearchLimit()]
+			break
+		}
+	}
+	if len(candidates) == 0 && len(searchErrs) == len(queries) {
+		return fail(&infraError{fmt.Errorf("search: %w", searchErrs[0])})
+	}
+	emit("searching", map[string]any{"queries": len(queries), "candidates": len(candidates)})
 	// Keep only independent, topically relevant, article-type candidates so
 	// section pages and same-site subpages never become evidence.
 	candidates = sources.FilterCandidates(candidates, sources.FilterContext{
@@ -351,7 +383,7 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 			})
 			continue
 		}
-		sclass := ClassifyPage(sdoc)
+		sclass := ClassifyEvidencePage(sdoc)
 		if sclass.Reason != "" || !sclass.IsArticle {
 			addSource(&storage.AnalysisSource{
 				AnalysisID: a.ID, CanonicalURL: sel.URL, CanonicalURLHash: sel.Hash,
@@ -379,6 +411,28 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 			"completed_sources": i + 1,
 			"source_limit":      MaxSourcesPerAnalysis,
 			"current_source":    map[string]any{"host": hostOf(sel.URL)},
+		})
+	}
+
+	// Minimum evidence gate: a verdict is produced only when enough
+	// independent sources were actually read. Otherwise the analysis is
+	// rejected as insufficient evidence rather than giving an unreliable
+	// verdict (PLAN.md §6). The submitted article itself never counts.
+	minRead := p.MinReadSources
+	if minRead <= 0 {
+		minRead = MinReadSourcesForVerdict
+	}
+	read := 0
+	for _, fs := range fetched {
+		if fs.ok && fs.sel.Hash != canon.Hash {
+			read++
+		}
+	}
+	if read < minRead {
+		return fail(&terminalError{
+			Reason:  ReasonInsufficientEvidence,
+			Message: SafeMessage(ReasonInsufficientEvidence),
+			Detail:  fmt.Sprintf("read %d independent sources, minimum %d required", read, minRead),
 		})
 	}
 
@@ -529,6 +583,12 @@ func textFingerprint(text string) string {
 // keep after filtering before relaxing the relevance requirement.
 const minEvidenceSources = 3
 
+// MinReadSourcesForVerdict is the minimum number of independent sources that
+// must actually be read (fetched and yielding usable text) before the
+// pipeline produces a verdict. Below it the analysis is rejected as
+// insufficient_evidence rather than giving an unreliable assessment.
+const MinReadSourcesForVerdict = 10
+
 // publisherResearchMaxAge is how long a domain's grounded publisher-reputation
 // research stays cached before it is re-researched. Research runs on a domain's
 // first appearance and then at most this often.
@@ -596,6 +656,40 @@ func buildSearchQuery(title, text string) string {
 		words++
 	}
 	return b.String()
+}
+
+// buildSearchQueries builds several complementary search angles for thorough
+// evidence gathering: the topic query (title + leading excerpt), the title
+// alone, and the article's distinctive key terms. A single query caps out at
+// the provider's per-query result limit, so multiple angles are what allow
+// research to go beyond that limit. Duplicates and empty queries are dropped.
+func buildSearchQueries(title, text string) []string {
+	var queries []string
+	seen := map[string]bool{}
+	add := func(q string) {
+		q = strings.TrimSpace(q)
+		if q == "" || seen[q] {
+			return
+		}
+		seen[q] = true
+		queries = append(queries, q)
+	}
+	add(buildSearchQuery(title, text))
+	add(buildSearchQuery(title, ""))
+	if terms := sources.KeyTerms(title); len(terms) > 0 {
+		add(strings.Join(terms, " "))
+	}
+	return queries
+}
+
+// candidateKey returns a deduplication key for a search candidate URL: the
+// canonical hash when parseable, else the normalized raw URL.
+func candidateKey(rawURL string) string {
+	c, err := articles.ParseAndCanonicalize(rawURL)
+	if err != nil {
+		return strings.ToLower(strings.TrimSpace(rawURL))
+	}
+	return c.Hash
 }
 
 func hostOf(rawURL string) string {

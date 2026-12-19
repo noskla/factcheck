@@ -136,6 +136,7 @@ Classify URL-specific failures explicitly. A rejection means that no reliable as
 | `unavailable` | DNS failure, connection failure, timeout, `404`, `410`, or persistent `5xx` after bounded retries | Retry only transient cases within the original job, then store a terminal rejection when retries are exhausted |
 | `unprocessable` | Unsupported content type, malformed document, empty extraction, excessive size, or unreadable article structure | Record the safe reason category without exposing raw parser or network errors |
 | `not_an_article` | Homepage, search page, login page, error page, random text, binary file, social feed, or other non-article content | Use deterministic page signals first and approved extracted text for Mistral classification only when needed, then store the rejection |
+| `insufficient_evidence` | Fewer than `MinReadSourcesForVerdict` independent sources could actually be read (fetched and yielding usable text) after searching all query angles | Store the rejection with the read/minimum counts as technical detail; never produce a verdict on insufficient evidence |
 
 Negative-cache rules:
 
@@ -245,6 +246,9 @@ Enforcement rules:
 - Add tests for 0, 1, 100, and 101 candidates, plus duplicate URLs and redirect aliases.
 - Combine the source cap with per-job time, byte, token, and external-API cost budgets.
 - Prefer primary sources, original reporting, reliable reference material, and credible contradicting evidence. Do not pad the bundle to reach 100 sources.
+- Search several complementary query angles (topic, title, key terms) per analysis: a single query caps out at the provider's per-query result limit, so multiple angles are required for thorough research. Merge and deduplicate candidates across angles.
+- Evidence sources do not need to be articles: profile pages, company sites, and reference pages are valid evidence. Sources must still pass the same safety checks (reachable, not paywalled, readable text); the article-type restriction applies only to the submitted URL.
+- Declare the minimum number of independently read sources required before a verdict in Go (`MinReadSourcesForVerdict`); below it, reject as `insufficient_evidence` instead of producing an unreliable verdict. The submitted article itself never counts toward the minimum.
 
 The backend stores the exact evidence-bundle hash and source IDs used for each decision, making the result reproducible and auditable.
 

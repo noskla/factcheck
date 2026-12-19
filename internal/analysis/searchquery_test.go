@@ -29,6 +29,33 @@ func TestBuildSearchQueryRespectsBudgets(t *testing.T) {
 	}
 }
 
+func TestBuildSearchQueriesMultipleAngles(t *testing.T) {
+	title := "Cuban Parliament Warns of Significant Loss"
+	queries := buildSearchQueries(title, "Leading excerpt body.")
+	if len(queries) != 3 {
+		t.Fatalf("expected 3 search angles, got %d: %v", len(queries), queries)
+	}
+	seen := map[string]bool{}
+	for _, q := range queries {
+		if strings.TrimSpace(q) == "" || seen[q] {
+			t.Fatalf("empty or duplicate query in %v", queries)
+		}
+		seen[q] = true
+	}
+	if queries[1] != title {
+		t.Fatalf("title-only angle = %q, want %q", queries[1], title)
+	}
+	if queries[2] != "cuban parliament warns significant loss" {
+		t.Fatalf("key-terms angle = %q", queries[2])
+	}
+}
+
+func TestBuildSearchQueriesEmpty(t *testing.T) {
+	if q := buildSearchQueries("", ""); len(q) != 0 {
+		t.Fatalf("expected no queries for empty input, got %v", q)
+	}
+}
+
 func TestBuildSearchQueryTruncatesAtWordBoundary(t *testing.T) {
 	// A title whose words would exceed the byte budget mid-word.
 	title := strings.Repeat("supercalifragilisticexpialidocious ", 20)

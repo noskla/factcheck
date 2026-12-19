@@ -97,10 +97,62 @@ func TestClassifyPage(t *testing.T) {
 }
 
 func TestRejectedPagesGetNoScores(t *testing.T) {
-	for _, reason := range []string{ReasonPaywall, ReasonUnavailable, ReasonUnprocessable, ReasonNotAnArticle} {
+	for _, reason := range []string{ReasonPaywall, ReasonUnavailable, ReasonUnprocessable, ReasonNotAnArticle, ReasonInsufficientEvidence} {
 		if msg := SafeMessage(reason); msg == "" {
 			t.Fatalf("reason %q must have a safe public message", reason)
 		}
+	}
+}
+
+// TestClassifyEvidencePage ensures evidence sources are judged by readability
+// and safety, not by whether they are articles.
+func TestClassifyEvidencePage(t *testing.T) {
+	prose := strings.Repeat("Readable reference text with verified facts. ", 20)
+	tests := []struct {
+		name       string
+		doc        *fetcher.Document
+		wantReason string // "" means usable as evidence
+	}{
+		{name: "company profile page is usable evidence", doc: doc(200, "text/html", `<html><head><meta property="og:type" content="website"><script type="application/ld+json">{"@type":"Organization"}</script></head><body>`+prose+`</body></html>`)},
+		{name: "paywalled source rejected", doc: doc(200, "text/html", `<html><body>paywall: subscription required to continue `+prose+`</body></html>`), wantReason: ReasonPaywall},
+		{name: "404 source unavailable", doc: doc(404, "text/html", "not found"), wantReason: ReasonUnavailable},
+		{name: "empty source unprocessable", doc: doc(200, "text/html", ``), wantReason: ReasonUnprocessable},
+		{name: "pdf source unprocessable", doc: doc(200, "application/pdf", "%PDF-1.4 binary"), wantReason: ReasonUnprocessable},
+		{name: "too little text unprocessable", doc: doc(200, "text/html", `<html><body><p>hi</p></body></html>`), wantReason: ReasonUnprocessable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ClassifyEvidencePage(tt.doc)
+			if got.Reason != tt.wantReason {
+				t.Fatalf("reason = %q, want %q", got.Reason, tt.wantReason)
+			}
+			if tt.wantReason == "" && !got.IsArticle {
+				t.Fatal("usable evidence must be marked usable")
+			}
+			if tt.wantReason != "" && got.Detail == "" {
+				t.Fatal("rejected evidence must carry a technical detail")
+			}
+		})
+	}
+}
+
+// TestEvidenceClassificationRelaxesArticleType ensures the article-type
+// restriction applies to the submitted URL only, not to evidence sources.
+func TestEvidenceClassificationRelaxesArticleType(t *testing.T) {
+	// A link-dominated listing page: rejected as a submitted article, but
+	// usable as an evidence source — information can be discovered anywhere.
+	var b strings.Builder
+	b.WriteString(`<html><head><title>Category</title></head><body><div>`)
+	for i := 0; i < 60; i++ {
+		b.WriteString(`<a href="/article/x">Some article headline text here</a> `)
+	}
+	b.WriteString(`</div><p>` + strings.Repeat("Readable context paragraph with facts. ", 20) + `</p></body></html>`)
+	d := doc(200, "text/html", b.String())
+	if got := ClassifyPage(d); got.Reason != ReasonNotAnArticle {
+		t.Fatalf("ClassifyPage reason = %q, want %q (detail %q)", got.Reason, ReasonNotAnArticle, got.Detail)
+	}
+	if got := ClassifyEvidencePage(d); got.Reason != "" || !got.IsArticle {
+		t.Fatalf("ClassifyEvidencePage should accept the page as evidence, got reason=%q detail=%q", got.Reason, got.Detail)
 	}
 }
 

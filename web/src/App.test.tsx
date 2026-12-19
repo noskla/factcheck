@@ -317,6 +317,7 @@ describe("cached rejection", () => {
     "unavailable",
     "unprocessable",
     "not_an_article",
+    "insufficient_evidence",
   ])("renders rejection reason %s without scores", async (reason) => {
     mockFetchOnce(rejectionResponse({ rejection_reason: reason }));
     render(<App />);

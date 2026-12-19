@@ -17,6 +17,9 @@ const (
 	ReasonUnavailable   = "unavailable"
 	ReasonUnprocessable = "unprocessable"
 	ReasonNotAnArticle  = "not_an_article"
+	// ReasonInsufficientEvidence means too few independent sources could
+	// actually be read to produce a reliable verdict (PLAN.md §6).
+	ReasonInsufficientEvidence = "insufficient_evidence"
 )
 
 // SafeMessage returns the public-safe message for a reason code. Raw parser
@@ -31,6 +34,8 @@ func SafeMessage(reason string) string {
 		return "This page could not be processed as an article."
 	case ReasonNotAnArticle:
 		return "This URL does not appear to point to an article — it looks like a listing, feed, profile, or home page. Submit a URL of a single article instead."
+	case ReasonInsufficientEvidence:
+		return fmt.Sprintf("Not enough independent sources could be read to produce a reliable assessment. At least %d readable sources are required before a verdict can be given.", MinReadSourcesForVerdict)
 	default:
 		return "This URL cannot be analyzed."
 	}
@@ -112,6 +117,53 @@ func ClassifyPage(doc *fetcher.Document) Classification {
 	}
 	return Classification{
 		IsArticle:   true,
+		Title:       content.Title,
+		Text:        text,
+		Method:      content.Method,
+		ContentHash: hashBytes(doc.Body),
+	}
+}
+
+// ClassifyEvidencePage classifies a fetched EVIDENCE source. Unlike the
+// submitted article, a source does not need to be an article: profile pages,
+// company sites, and reference pages are valid evidence — information can be
+// discovered anywhere on the internet (PLAN.md §6). What matters is that the
+// page was reachable, is not paywalled, and yields readable text. Safety
+// checks (HTTP status, paywall/access signals, binary content) are identical
+// to ClassifyPage; only the article-type judgments are skipped.
+func ClassifyEvidencePage(doc *fetcher.Document) Classification {
+	if doc.StatusCode == 404 || doc.StatusCode == 410 {
+		return Classification{Reason: ReasonUnavailable, Detail: fmt.Sprintf("http_status=%d", doc.StatusCode)}
+	}
+	if doc.StatusCode == 401 || doc.StatusCode == 403 {
+		if sig := paywallSignal(doc, extractHTMLText(string(doc.Body))); sig != "" {
+			return Classification{Reason: ReasonPaywall, Detail: fmt.Sprintf("http_status=%d; %s", doc.StatusCode, sig)}
+		}
+		return Classification{Reason: ReasonUnavailable, Detail: fmt.Sprintf("http_status=%d", doc.StatusCode)}
+	}
+	if doc.StatusCode >= 500 || doc.StatusCode < 200 || doc.StatusCode >= 300 {
+		return Classification{Reason: ReasonUnavailable, Detail: fmt.Sprintf("http_status=%d", doc.StatusCode)}
+	}
+	ct := strings.ToLower(doc.ContentType)
+	if strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "video/") ||
+		strings.HasPrefix(ct, "application/octet-stream") || strings.HasPrefix(ct, "application/pdf") {
+		return Classification{Reason: ReasonUnprocessable, Detail: fmt.Sprintf("content type %q yields no readable text", ct)}
+	}
+	content := ExtractContent(doc)
+	text := content.Text
+	if sig := paywallSignal(doc, text); sig != "" {
+		return Classification{Reason: ReasonPaywall, Detail: sig}
+	}
+	proseRunes := len([]rune(strings.TrimSpace(text)))
+	if len(bytes.TrimSpace(doc.Body)) == 0 || proseRunes < minProseRunes {
+		detail := fmt.Sprintf("extracted prose %d runes below minimum %d", proseRunes, minProseRunes)
+		if len(bytes.TrimSpace(doc.Body)) == 0 {
+			detail = "empty response body"
+		}
+		return Classification{Reason: ReasonUnprocessable, Title: content.Title, Detail: detail}
+	}
+	return Classification{
+		IsArticle:   true, // usable as evidence
 		Title:       content.Title,
 		Text:        text,
 		Method:      content.Method,
