@@ -126,3 +126,20 @@ func TestFilterCandidatesRelaxesWhenTooFewRelevant(t *testing.T) {
 		t.Fatalf("relaxed pass should keep independent candidates, got %d", len(got))
 	}
 }
+
+func TestRelevanceScoreMatchesInflectedForms(t *testing.T) {
+	// Polish inflection: the article term "militaryzacja" (nominative) must
+	// match a snippet containing "militaryzacji" (genitive). Whole-word
+	// substring matching would miss this; stem matching must not.
+	cand := search.Candidate{Title: "Raport", Snippet: "o militaryzacji granicy i pushbackach"}
+	if got := relevanceScore(cand, []string{"militaryzacja"}); got != 1 {
+		t.Fatalf("inflected form should match via stem, got score %d", got)
+	}
+	if got := relevanceScore(cand, []string{"granicy"}); got != 1 {
+		t.Fatalf("inflected form granicy/granicą should match via stem, got score %d", got)
+	}
+	// Unrelated terms still score zero.
+	if got := relevanceScore(cand, []string{"photosynthesis"}); got != 0 {
+		t.Fatalf("unrelated term should score 0, got %d", got)
+	}
+}

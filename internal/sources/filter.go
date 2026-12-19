@@ -66,13 +66,29 @@ func IsUtilityURL(rawURL string) bool {
 	return utilityPathRE.MatchString(c.URL.Path)
 }
 
+// stemRunes is the prefix length used for relevance matching. Matching on
+// stems rather than whole words lets inflected forms match: Polish
+// "militaryzacji" and "militaryzacja" share the stem "milit", so topically
+// related results are not dropped just because of grammatical case.
+const stemRunes = 5
+
+// stem returns the matching prefix of a key term.
+func stem(term string) string {
+	r := []rune(term)
+	if len(r) > stemRunes {
+		return string(r[:stemRunes])
+	}
+	return term
+}
+
 // relevanceScore counts how many distinctive article key terms appear in the
-// candidate's title+snippet.
+// candidate's title+snippet, matching on word stems so inflected forms of a
+// term still count (common in Polish and other fusional languages).
 func relevanceScore(candidate search.Candidate, terms []string) int {
 	hay := strings.ToLower(candidate.Title + " " + candidate.Snippet)
 	score := 0
 	for _, t := range terms {
-		if strings.Contains(hay, t) {
+		if strings.Contains(hay, stem(t)) {
 			score++
 		}
 	}

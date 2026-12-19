@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -96,5 +97,62 @@ func TestStaanProviderErrors(t *testing.T) {
 func TestNewStaanProviderRequiresKey(t *testing.T) {
 	if _, err := NewStaanProvider("", ""); err == nil {
 		t.Fatal("empty API key must be rejected")
+	}
+}
+
+func TestStaanProviderPaginates(t *testing.T) {
+	var offsets []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		offset := r.URL.Query().Get("offset")
+		offsets = append(offsets, offset)
+		w.Header().Set("Content-Type", "application/json")
+		n := staanPageSize // full pages forever; the provider cap must stop it
+		results := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			results = append(results, fmt.Sprintf(`{"title":"T%s_%d","url":"https://e.example.org/%s/%d","snippet":"s"}`, offset, i, offset, i))
+		}
+		_, _ = w.Write([]byte(`{"web":{"results":[` + strings.Join(results, ",") + `]}}`))
+	}))
+	defer server.Close()
+
+	p, _ := NewStaanProvider("key", "")
+	p.BaseURL = server.URL
+	p.Client = server.Client()
+
+	// A large limit paginates, capped at staanMaxPages pages.
+	cands, err := p.Search(context.Background(), "q", 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cands) != staanMaxPages*staanPageSize {
+		t.Fatalf("got %d candidates, want %d (%d pages)", len(cands), staanMaxPages*staanPageSize, staanMaxPages)
+	}
+	if len(offsets) != staanMaxPages || offsets[0] != "0" || offsets[1] != "10" {
+		t.Fatalf("offsets requested = %v, want [0 10] (capped at %d pages)", offsets, staanMaxPages)
+	}
+}
+
+func TestStaanProviderStopsOnShortPage(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		// A short first page means the query is exhausted: no second request.
+		_, _ = w.Write([]byte(`{"web":{"results":[{"title":"A","url":"https://a.example.org/1","snippet":"s"}]}}`))
+	}))
+	defer server.Close()
+
+	p, _ := NewStaanProvider("key", "")
+	p.BaseURL = server.URL
+	p.Client = server.Client()
+	cands, err := p.Search(context.Background(), "q", 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cands) != 1 {
+		t.Fatalf("got %d candidates, want 1", len(cands))
+	}
+	if requests != 1 {
+		t.Fatalf("requests = %d, want 1 (short page stops pagination)", requests)
 	}
 }
