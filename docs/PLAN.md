@@ -247,7 +247,7 @@ Enforcement rules:
 - Combine the source cap with per-job time, byte, token, and external-API cost budgets.
 - Prefer primary sources, original reporting, reliable reference material, and credible contradicting evidence. Do not pad the bundle to reach 100 sources.
 - Search several complementary query angles (topic, title, key terms) per analysis: a single query caps out at the provider's per-query result limit, so multiple angles are required for thorough research. Merge and deduplicate candidates across angles.
-- Evidence sources do not need to be articles: profile pages, company sites, and reference pages are valid evidence. Sources must still pass the same safety checks (reachable, not paywalled, readable text); the article-type restriction applies only to the submitted URL.
+- Evidence sources do not need to be articles: profile pages, company sites, reference pages, and content-section pages (category/tag/author/archive) are valid evidence — information can be discovered anywhere. Only utility/security URLs (login, cart, account, API endpoints, feeds, sitemaps) are pre-filtered. Sources must still pass the same safety checks (reachable, not paywalled, readable text) at fetch time; the article-type restriction applies only to the submitted URL.
 - Declare the minimum number of independently read sources required before a verdict in Go (`MinReadSourcesForVerdict`); below it, reject as `insufficient_evidence` instead of producing an unreliable verdict. The submitted article itself never counts toward the minimum.
 
 The backend stores the exact evidence-bundle hash and source IDs used for each decision, making the result reproducible and auditable.

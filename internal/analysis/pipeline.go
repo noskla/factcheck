@@ -322,8 +322,9 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 		return fail(&infraError{fmt.Errorf("search: %w", searchErrs[0])})
 	}
 	emit("searching", map[string]any{"queries": len(queries), "candidates": len(candidates)})
-	// Keep only independent, topically relevant, article-type candidates so
-	// section pages and same-site subpages never become evidence.
+	// Keep only independent, topically relevant candidates; utility pages
+	// (login/cart/API/feeds) are excluded, but content-section pages are
+	// allowed — sources do not need to be articles.
 	candidates = sources.FilterCandidates(candidates, sources.FilterContext{
 		ArticleTitle:             classification.Title,
 		ArticleRegistrableDomain: registrable,

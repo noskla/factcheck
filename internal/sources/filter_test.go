@@ -35,45 +35,60 @@ func contains(s []string, v string) bool {
 	return false
 }
 
-func TestIsNonArticleURL(t *testing.T) {
+func TestIsUtilityURL(t *testing.T) {
 	cases := map[string]bool{
-		"https://oko.press/kategoria/multimedia": true,
-		"https://oko.press/audio":                true,
+		// Utility/security pages are filtered.
+		"https://example.com/search?q=x":      true,
+		"https://example.com/login":           true,
+		"https://example.com/cart":            true,
+		"https://example.com/wp-json/wp/v2":   true,
+		"https://example.com/feed":            true,
+		"https://example.com/api/v1/articles": true,
+		"https://example.com/sitemap.xml":     false, // ".xml" suffix, not a path segment
+		"not-a-url":                           true,  // unparseable
+		// Content-section pages are NOT filtered: sources need not be articles.
+		"https://oko.press/kategoria/multimedia": false,
+		"https://oko.press/audio":                false,
 		"https://oko.press/15procent":            false, // article-like slug
-		"https://example.com/tag/politics":       true,
-		"https://example.com/author/jane":        true,
+		"https://example.com/tag/politics":       false,
+		"https://example.com/author/jane":        false,
 		"https://example.com/news/real-article":  false,
-		"https://example.com/category/news":      true,
-		"https://example.com/search?q=x":         true,
-		"https://example.com/page/2":             true,
+		"https://example.com/category/news":      false,
+		"https://example.com/page/2":             false,
+		"https://example.com/archive/2026":       false,
 	}
 	for url, want := range cases {
-		if got := IsNonArticleURL(url); got != want {
-			t.Errorf("IsNonArticleURL(%q) = %v, want %v", url, got, want)
+		if got := IsUtilityURL(url); got != want {
+			t.Errorf("IsUtilityURL(%q) = %v, want %v", url, got, want)
 		}
 	}
 }
 
-func TestFilterCandidatesExcludesSameDomainAndNonArticles(t *testing.T) {
+func TestFilterCandidatesExcludesSameDomainAndUtility(t *testing.T) {
 	ctx := FilterContext{
 		ArticleTitle:             "Grzegorz Braun list of sins",
 		ArticleRegistrableDomain: "oko.press",
 	}
 	candidates := []search.Candidate{
-		{URL: "https://oko.press/kategoria/multimedia", Title: "Multimedia", Snippet: "Grzegorz Braun"},       // same domain + non-article
-		{URL: "https://oko.press/audio", Title: "Audio", Snippet: "Grzegorz Braun"},                           // same domain + non-article
-		{URL: "https://oko.press/inne-artykul", Title: "Inny", Snippet: "Grzegorz Braun"},                     // same domain (article) - excluded for independence
-		{URL: "https://tvn24.pl/braun-grzegorz", Title: "Grzegorz Braun", Snippet: "Braun w sejmie"},          // relevant, independent, article
-		{URL: "https://wikipedia.org/wiki/Grzegorz_Braun", Title: "Grzegorz Braun", Snippet: "Braun polityk"}, // relevant, independent
-		{URL: "https://example.com/unrelated", Title: "Cooking recipes", Snippet: "How to bake bread"},        // unrelated
+		{URL: "https://oko.press/kategoria/multimedia", Title: "Multimedia", Snippet: "Grzegorz Braun"},        // same domain - excluded for independence
+		{URL: "https://oko.press/audio", Title: "Audio", Snippet: "Grzegorz Braun"},                            // same domain - excluded for independence
+		{URL: "https://oko.press/inne-artykul", Title: "Inny", Snippet: "Grzegorz Braun"},                      // same domain (article) - excluded for independence
+		{URL: "https://tvn24.pl/braun-grzegorz", Title: "Grzegorz Braun", Snippet: "Braun w sejmie"},           // relevant, independent, article
+		{URL: "https://wikipedia.org/wiki/Grzegorz_Braun", Title: "Grzegorz Braun", Snippet: "Braun polityk"},  // relevant, independent
+		{URL: "https://example.com/unrelated", Title: "Cooking recipes", Snippet: "How to bake bread"},         // unrelated
+		{URL: "https://independent.example.org/category/news", Title: "Grzegorz Braun", Snippet: "Braun news"}, // content-section URL, independent, relevant
+		{URL: "https://independent.example.org/login", Title: "Grzegorz Braun", Snippet: "Braun login"},        // utility URL - excluded
 	}
 	got := FilterCandidates(candidates, ctx, 1)
 	for _, c := range got {
 		if c.URL == "https://oko.press/kategoria/multimedia" || c.URL == "https://oko.press/audio" {
-			t.Errorf("same-domain non-article %q must be excluded", c.URL)
+			t.Errorf("same-domain %q must be excluded", c.URL)
 		}
 		if c.URL == "https://oko.press/inne-artykul" {
 			t.Errorf("same-domain article %q must be excluded (independence)", c.URL)
+		}
+		if c.URL == "https://independent.example.org/login" {
+			t.Errorf("utility URL %q must be excluded", c.URL)
 		}
 	}
 	// Relevant independent sources must be kept.
@@ -86,6 +101,11 @@ func TestFilterCandidatesExcludesSameDomainAndNonArticles(t *testing.T) {
 	}
 	if !kept["https://wikipedia.org/wiki/Grzegorz_Braun"] {
 		t.Error("relevant independent source wikipedia must be kept")
+	}
+	// Content-section URLs from independent domains are kept: sources need
+	// not be articles.
+	if !kept["https://independent.example.org/category/news"] {
+		t.Error("independent content-section URL must be kept (sources need not be articles)")
 	}
 	// Unrelated source should be dropped when enough relevant ones exist.
 	if kept["https://example.com/unrelated"] {

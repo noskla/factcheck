@@ -16,9 +16,13 @@ type FilterContext struct {
 	ArticleRegistrableDomain string
 }
 
-// nonArticlePathRE matches URL paths that are section/listing/utility pages,
-// not individual articles (category/tag/author/audio/video/search pages).
-var nonArticlePathRE = regexp.MustCompile(`(?i)/(kategoria|kategorie|category|categories|tag|tags|tagged|author|authors|autores|audio|audios|video|videos|multimedia|podcast|podcasts|gallery|galleries|photo|photos|image|images|search|szukaj|login|signin|signup|register|account|checkout|cart|page/\d+|strona/\d+|archiwum|archive|archives|sitemap|wp-content|wp-json|feed|rss|api)(/|$|\?)`)
+// utilityPathRE matches URL paths for utility/security pages that never yield
+// readable evidence (login, cart, account, API endpoints, feeds, sitemaps).
+// Content-section paths (category/tag/author/video/archive/pagination) are
+// deliberately NOT filtered: evidence sources do not need to be articles —
+// information can be discovered anywhere — and fetch-time classification
+// (ClassifyEvidencePage) judges whether a page yields readable text.
+var utilityPathRE = regexp.MustCompile(`(?i)/(search|szukaj|login|signin|signup|register|account|checkout|cart|sitemap|wp-content|wp-json|feed|rss|api)(/|$|\?)`)
 
 // stopwords is a small language-agnostic-ish set of high-frequency words that
 // carry no topical signal. Kept minimal to avoid language-specific bias.
@@ -52,14 +56,14 @@ func KeyTerms(title string) []string {
 	return terms
 }
 
-// IsNonArticleURL reports whether a candidate URL path is a section/listing/
-// utility page rather than an individual article.
-func IsNonArticleURL(rawURL string) bool {
+// IsUtilityURL reports whether a candidate URL path is a utility/security
+// page (login, cart, API endpoint, feed) that never yields readable evidence.
+func IsUtilityURL(rawURL string) bool {
 	c, err := articles.ParseAndCanonicalize(rawURL)
 	if err != nil {
 		return true // unparseable candidates are not usable evidence
 	}
-	return nonArticlePathRE.MatchString(c.URL.Path)
+	return utilityPathRE.MatchString(c.URL.Path)
 }
 
 // relevanceScore counts how many distinctive article key terms appear in the
@@ -76,14 +80,16 @@ func relevanceScore(candidate search.Candidate, terms []string) int {
 }
 
 // FilterCandidates removes candidates that are not independent, relevant
-// article evidence:
+// evidence:
 //   - same registrable domain as the submitted article (not independent),
-//   - non-article section/listing/utility URLs,
+//   - utility/security URLs (login, cart, API endpoints, feeds),
 //   - topically unrelated candidates (no key-term overlap).
 //
-// If strict filtering leaves too few candidates, the relevance requirement is
-// relaxed (but domain and article-type filters still apply) so the evidence
-// bundle is not emptied.
+// Content-section URLs (category/tag/author/archive pages) are NOT filtered:
+// sources do not need to be articles, and fetch-time classification judges
+// readability. If strict filtering leaves too few candidates, the relevance
+// requirement is relaxed (but domain and utility filters still apply) so the
+// evidence bundle is not emptied.
 func FilterCandidates(candidates []search.Candidate, ctx FilterContext, minKeep int) []search.Candidate {
 	terms := KeyTerms(ctx.ArticleTitle)
 
@@ -102,8 +108,8 @@ func FilterCandidates(candidates []search.Candidate, ctx FilterContext, minKeep 
 			articles.RegistrableDomain(canon.URL.Hostname()) == ctx.ArticleRegistrableDomain {
 			continue
 		}
-		// Article-type: exclude section/listing/utility pages.
-		if IsNonArticleURL(c.URL) {
+		// Utility pages never yield readable evidence.
+		if IsUtilityURL(c.URL) {
 			continue
 		}
 		independent = append(independent, scored{c: c, score: relevanceScore(c, terms)})
