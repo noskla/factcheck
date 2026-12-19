@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import type { AnalysisResponse, SourceDTO } from "./api";
 import { formatTimestamp } from "./api";
 import { content } from "./content";
+import type { HistoryEntry } from "./history";
 import type { State } from "./stateMachine";
 
 /* ---------- Icons (inline SVG; no sprite / no injected HTML) ---------- */
@@ -124,6 +125,46 @@ export function UrlForm({ onSubmit, busy }: { onSubmit: (url: string) => void; b
         </p>
       )}
     </form>
+  );
+}
+
+/* ---------- History (landing page; front-end only, localStorage) ---------- */
+
+export function HistoryList({
+  entries,
+  onSelect,
+}: {
+  entries: HistoryEntry[];
+  onSelect: (entry: HistoryEntry) => void;
+}) {
+  if (entries.length === 0) return null;
+  return (
+    <section className="history" aria-label={content.historyTitle}>
+      <h2 className="label">{content.historyTitle}</h2>
+      <ul className="history__list">
+        {entries.map((entry) => (
+          <li key={entry.id}>
+            <button type="button" className="history__item" onClick={() => onSelect(entry)}>
+              <span className="history__title">{entry.title || entry.url}</span>
+              <span className="history__meta">
+                {entry.publisherDomain && <span>{entry.publisherDomain}</span>}
+                {typeof entry.misinformationLevel === "number" && (
+                  <span>
+                    {content.misinformationLabel}: {entry.misinformationLevel}
+                  </span>
+                )}
+                {typeof entry.manipulationLevel === "number" && (
+                  <span>
+                    {content.manipulationLabel}: {entry.manipulationLevel}
+                  </span>
+                )}
+                {entry.scannedAt && <time dateTime={entry.scannedAt}>{formatTimestamp(entry.scannedAt)}</time>}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 

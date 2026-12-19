@@ -11,6 +11,7 @@ export const content = {
   navAnalyze: "Analyze article",
 
   formLabel: "Paste article URL",
+  historyTitle: "Latest analysed",
   /** Accessible name of the form landmark; distinct from the input's visible
    * label so the two are unambiguous for assistive technology. */
   formLandmark: "Article analysis form",

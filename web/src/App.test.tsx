@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { content } from "./content";
+import { loadHistory, saveHistoryEntry } from "./history";
 import type { AnalysisResponse } from "./api";
 
 // --- Fetch mock helpers ---
@@ -98,6 +99,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn());
   MockWebSocket.instances = [];
   vi.stubGlobal("WebSocket", MockWebSocket);
+  localStorage.clear();
 });
 
 afterEach(() => {
@@ -135,6 +137,63 @@ describe("App shell", () => {
     expect(
       main.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  });
+});
+
+describe("History (landing page, front-end only)", () => {
+  const queuedResponse = {
+    status: "queued",
+    analysis_id: "a-1",
+    ticket: "t-1",
+    bias_applicable: false,
+    source_limit: 100,
+    rescan_cooldown_hours: 336,
+  };
+
+  it("saves a completed analysis to localStorage", async () => {
+    mockFetchOnce(queuedResponse, 202);
+    render(<App />);
+    await submitUrl();
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0));
+
+    // Terminal event pulls the authoritative snapshot, then the result shows.
+    mockFetchOnce(successResponse({ status: "succeeded", title: "Analysed Article Title" }));
+    act(() => lastSocket().emit(progressEvent(9, { phase: "completed" })));
+    expect(await screen.findByText("Analysed Article Title")).toBeInTheDocument();
+
+    const stored = loadHistory();
+    expect(stored).toHaveLength(1);
+    expect(stored[0].id).toBe("a-1");
+    expect(stored[0].url).toBe("https://example.com/article");
+    expect(stored[0].title).toBe("Analysed Article Title");
+  });
+
+  it("lists saved articles under the input on the landing page and loads one on click", async () => {
+    saveHistoryEntry({
+      id: "a-9",
+      url: "https://old.example/article",
+      title: "Old Analysed Article",
+      misinformationLevel: 42,
+      scannedAt: "2025-06-01T12:00:00Z",
+    });
+    render(<App />);
+
+    // Landing page (idle): the saved article is listed under the input box.
+    const item = await screen.findByRole("button", { name: /Old Analysed Article/ });
+    expect(item).toBeInTheDocument();
+
+    // Clicking reloads the cached result from the API (no new scan).
+    mockFetchOnce(successResponse({ status: "succeeded", analysis_id: "a-9", title: "Old Analysed Article" }));
+    const user = userEvent.setup();
+    await user.click(item);
+    expect(await screen.findByRole("heading", { name: "Old Analysed Article" })).toBeInTheDocument();
+    // The result view replaces the landing page, so the list is hidden now.
+    expect(screen.queryByRole("button", { name: /Old Analysed Article/ })).not.toBeInTheDocument();
+  });
+
+  it("shows no history section when nothing was analysed yet", () => {
+    render(<App />);
+    expect(screen.queryByText(content.historyTitle)).not.toBeInTheDocument();
   });
 });
 

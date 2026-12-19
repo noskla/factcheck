@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useRef } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
   getAnalysis,
   issueTicket,
@@ -8,6 +8,7 @@ import {
   type ProgressEvent,
 } from "./api";
 import {
+  HistoryList,
   Icon,
   ProgressView,
   RejectionPanel,
@@ -15,6 +16,7 @@ import {
   UrlForm,
 } from "./components";
 import { content } from "./content";
+import { loadHistory, saveHistoryEntry, type HistoryEntry } from "./history";
 import { initialState, reducer, type State } from "./stateMachine";
 
 const WS_BASE = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
@@ -27,6 +29,7 @@ function backoffMs(attempt: number): number {
 
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
+  const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectAttempt = useRef(0);
   const reconnectTimer = useRef<number | null>(null);
@@ -125,6 +128,41 @@ export default function App() {
 
   useEffect(() => () => closeSocket(), [closeSocket]);
 
+  // Persist completed analyses to the front-end-only history (localStorage).
+  // Cached hits count too: the article was analysed before and the user is
+  // looking at it now. Dedup by URL keeps a rescan as a single entry.
+  useEffect(() => {
+    if (state.phase !== "completed" && state.phase !== "cached_success") return;
+    if (!state.result?.analysis_id || !state.submittedUrl) return;
+    setHistory(
+      saveHistoryEntry({
+        id: state.result.analysis_id,
+        url: state.submittedUrl,
+        title: state.result.title,
+        misinformationLevel: state.result.misinformation_level,
+        manipulationLevel: state.result.manipulation_level,
+        scannedAt: state.result.scanned_at,
+        publisherDomain: state.result.publisher_domain,
+      }),
+    );
+  }, [state.phase, state.result, state.submittedUrl]);
+
+  // Reload a saved analysis from the API (cached result, no new scan).
+  const handleHistorySelect = useCallback(
+    async (entry: HistoryEntry) => {
+      closeSocket();
+      // Record the URL as submitted so rescans and future saves have it.
+      dispatch({ type: "SUBMIT", url: entry.url });
+      try {
+        const resp = await getAnalysis(entry.id);
+        dispatch({ type: "SUBMIT_RESULT", resp });
+      } catch {
+        dispatch({ type: "ERROR", message: content.errorGeneric });
+      }
+    },
+    [closeSocket],
+  );
+
   const handleSubmit = useCallback(
     async (url: string) => {
       closeSocket();
@@ -192,6 +230,8 @@ export default function App() {
 
       <main className="main">
         <UrlForm onSubmit={handleSubmit} busy={busy} />
+
+        {state.phase === "idle" && <HistoryList entries={history} onSelect={handleHistorySelect} />}
 
         {state.phase === "idle" && <p className="hint">{content.idleHint}</p>}
 
