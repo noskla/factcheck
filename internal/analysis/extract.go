@@ -111,15 +111,52 @@ func extractHTMLTitle(html string) string {
 	return t
 }
 
+// indexFoldASCII returns the byte index of the first case-insensitive
+// (ASCII-only) occurrence of substr in s, or -1. Unlike lowercasing the whole
+// string and indexing that copy, it never transforms s, so the returned index
+// is always a valid byte offset into s — even when s contains Unicode whose
+// case mapping changes byte length (e.g. 'İ' expands, 'ẞ' contracts), which
+// previously caused slice-out-of-range panics. HTML tag names are ASCII, so
+// ASCII folding is sufficient and correct.
+func indexFoldASCII(s, substr string) int {
+	if substr == "" {
+		return 0
+	}
+	if len(substr) > len(s) {
+		return -1
+	}
+	for i := 0; i+len(substr) <= len(s); i++ {
+		if asciiFoldEqualAt(s, i, substr) {
+			return i
+		}
+	}
+	return -1
+}
+
+func asciiFoldEqualAt(s string, i int, substr string) bool {
+	for j := 0; j < len(substr); j++ {
+		a, b := s[i+j], substr[j]
+		if 'A' <= a && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if 'A' <= b && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
 // extractHTMLText extracts readable prose from semantic HTML, removing
 // boilerplate containers first.
 func extractHTMLText(html string) string {
-	lower := strings.ToLower(html)
 	segment := html
 	// Prefer the most specific semantic container.
 	for _, tag := range []string{"article", "main", "body"} {
-		if i := strings.Index(lower, "<"+tag); i >= 0 {
-			end := strings.Index(lower[i:], "</"+tag+">")
+		if i := indexFoldASCII(html, "<"+tag); i >= 0 {
+			end := indexFoldASCII(html[i:], "</"+tag+">")
 			if end > 0 {
 				segment = html[i : i+end]
 			} else {
@@ -154,7 +191,7 @@ func removeBoilerplateClassed(s string) string {
 			}
 		}
 		rest := s[loc[1]:]
-		closeIdx := strings.Index(strings.ToLower(rest), "</"+tagName+">")
+		closeIdx := indexFoldASCII(rest, "</"+tagName+">")
 		if closeIdx < 0 {
 			// No close: drop just the opening tag.
 			s = s[:loc[0]] + rest
@@ -167,6 +204,7 @@ func removeBoilerplateClassed(s string) string {
 // extractJSONLD parses application/ld+json blocks for articleBody/description.
 func extractJSONLD(html string) (text, title string) {
 	re := regexp.MustCompile(`(?is)<script[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>`)
+	bestTitle, bestPrio := "", -1
 	for _, m := range re.FindAllStringSubmatch(html, -1) {
 		if len(m) < 2 {
 			continue
@@ -184,16 +222,47 @@ func extractJSONLD(html string) (text, title string) {
 					text = desc
 				}
 			}
-			if title == "" {
-				if h, ok := item["headline"].(string); ok {
-					title = h
-				} else if n, ok := item["name"].(string); ok {
-					title = n
+			if cand, prio := jsonldTitleCandidate(item); prio > bestPrio {
+				bestTitle, bestPrio = cand, prio
+			}
+		}
+	}
+	return normalizeText(stripTags(text)), bestTitle
+}
+
+// jsonldTitleCandidate returns a node's title candidate and a priority so the
+// article's own headline wins over, e.g., the publisher's name:
+// article-typed headline (3) > any headline (2) > article-typed name (1) >
+// any name (0).
+func jsonldTitleCandidate(item map[string]any) (string, int) {
+	isArticle := false
+	switch t := item["@type"].(type) {
+	case string:
+		lt := strings.ToLower(t)
+		isArticle = strings.Contains(lt, "article") || strings.Contains(lt, "posting")
+	case []any:
+		for _, e := range t {
+			if s, ok := e.(string); ok {
+				ls := strings.ToLower(s)
+				if strings.Contains(ls, "article") || strings.Contains(ls, "posting") {
+					isArticle = true
 				}
 			}
 		}
 	}
-	return normalizeText(stripTags(text)), title
+	if h, ok := item["headline"].(string); ok && strings.TrimSpace(h) != "" {
+		if isArticle {
+			return strings.TrimSpace(h), 3
+		}
+		return strings.TrimSpace(h), 2
+	}
+	if n, ok := item["name"].(string); ok && strings.TrimSpace(n) != "" {
+		if isArticle {
+			return strings.TrimSpace(n), 1
+		}
+		return strings.TrimSpace(n), 0
+	}
+	return "", -1
 }
 
 func flattenJSONLD(v any) []map[string]any {

@@ -198,19 +198,19 @@ func looksLikeNonArticle(doc *fetcher.Document, title string) bool {
 }
 
 func removeBlocks(s, tag string) string {
-	lower := strings.ToLower(s)
+	open := "<" + tag
+	closeTag := "</" + tag + ">"
 	for {
-		i := strings.Index(lower, "<"+tag)
+		i := indexFoldASCII(s, open)
 		if i < 0 {
 			return s
 		}
-		j := strings.Index(lower[i:], "</"+tag+">")
-		if j < 0 {
+		relEnd := indexFoldASCII(s[i:], closeTag)
+		if relEnd < 0 {
 			return s[:i]
 		}
-		j += i + len(tag) + 3
-		s = s[:i] + s[j:]
-		lower = strings.ToLower(s)
+		after := i + relEnd + len(closeTag)
+		s = s[:i] + s[after:]
 	}
 }
 

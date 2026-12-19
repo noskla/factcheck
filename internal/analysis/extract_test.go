@@ -124,6 +124,50 @@ func TestExtractContentEmptyPage(t *testing.T) {
 	}
 }
 
+// TestExtractContentUnicodeByteLengthChange reproduces a real panic: when the
+// HTML contains Unicode whose lowercase mapping changes byte length (e.g. 'Ⱥ'
+// U+023A expands 2->3 bytes), indexing a lowercased copy and slicing the
+// original string goes out of range. Extraction must use byte offsets into
+// the original string.
+func TestExtractContentUnicodeByteLengthChange(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`<html><body>`)
+	// 'Ⱥ' expands when lowercased; enough of them push naive lower-index
+	// slicing past the end of the original string.
+	b.WriteString(strings.Repeat("Ⱥ", 60))
+	b.WriteString(`<article>`)
+	b.WriteString(strings.Repeat("Real article prose about the topic. ", 20))
+	b.WriteString(`</article></body></html>`)
+
+	doc := &fetcher.Document{
+		StatusCode: 200, ContentType: "text/html",
+		Body:   []byte(b.String()),
+		Header: map[string][]string{},
+	}
+	// Must not panic and must recover the article prose.
+	got := ExtractContent(doc)
+	if !strings.Contains(got.Text, "Real article prose about the topic.") {
+		t.Fatalf("article prose not recovered (method=%s, len=%d)", got.Method, len([]rune(got.Text)))
+	}
+}
+
+func TestIndexFoldASCII(t *testing.T) {
+	// Case-insensitive ASCII match returns offsets into the ORIGINAL string.
+	s := "ȺȺ<ARTICLE>x</ARTICLE>"
+	if i := indexFoldASCII(s, "<article"); i < 0 {
+		t.Fatal("should find <article case-insensitively")
+	} else if s[i:i+8] != "<ARTICLE" {
+		t.Fatalf("offset does not point at the original bytes: %q", s[i:i+8])
+	}
+	if i := indexFoldASCII(s, "<main"); i != -1 {
+		t.Fatalf("should not find <main, got %d", i)
+	}
+	// Offsets are valid byte offsets into s even with multibyte runes present.
+	if i := indexFoldASCII(s, "</article>"); i < 0 || i+len("</ARTICLE>") > len(s) {
+		t.Fatalf("close-tag offset out of range: %d (len %d)", i, len(s))
+	}
+}
+
 func TestBuildSearchQueryUsesTitleAndContent(t *testing.T) {
 	q := buildSearchQuery("Grzegorz Braun list of sins", "Leading paragraph about the topic. "+strings.Repeat("more ", 200))
 	if !strings.Contains(q, "Grzegorz Braun list of sins") {
