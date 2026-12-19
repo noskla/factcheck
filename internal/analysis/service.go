@@ -31,6 +31,7 @@ func NewService(db *sql.DB, clock Clock, tickets *websocket.TicketStore) *Servic
 type SubmitResponse struct {
 	Status              string      `json:"status"` // cached_success, cached_rejection, queued, running, blocked
 	AnalysisID          string      `json:"analysis_id"`
+	Title               *string     `json:"title,omitempty"` // extracted article title
 	WSURL               string      `json:"ws_url,omitempty"`
 	Ticket              string      `json:"ticket,omitempty"`
 	Category            *string     `json:"category,omitempty"`
@@ -54,6 +55,7 @@ type SubmitResponse struct {
 	PublisherDescription string `json:"publisher_description,omitempty"`
 	PublisherEvidenceURL string `json:"publisher_evidence_url,omitempty"`
 	PublisherConfidence  string `json:"publisher_confidence,omitempty"`
+	PublisherDomain      string `json:"publisher_domain,omitempty"`
 	ContentChanged      bool        `json:"content_changed,omitempty"`
 }
 
@@ -146,6 +148,7 @@ func (s *Service) GetAnalysis(ctx context.Context, id string) (*SubmitResponse, 
 	switch a.Status {
 	case "succeeded":
 		resp.Status = "completed"
+		resp.Title = a.Title
 		resp.Category = a.Category
 		resp.MisinformationLevel = a.MisinformationLevel
 		resp.ManipulationLevel = a.ManipulationLevel
@@ -303,6 +306,7 @@ func (s *Service) cachedSuccessResponse(ctx context.Context, a *storage.Analysis
 	resp := &SubmitResponse{
 		Status:              "cached_success",
 		AnalysisID:          a.ID,
+		Title:               a.Title,
 		Category:            a.Category,
 		MisinformationLevel: a.MisinformationLevel,
 		ManipulationLevel:   a.ManipulationLevel,
@@ -349,6 +353,7 @@ func (s *Service) attachPublisher(ctx context.Context, resp *SubmitResponse, a *
 	resp.PublisherDescription = domain.PublisherDescription
 	resp.PublisherEvidenceURL = domain.PublisherEvidenceURL
 	resp.PublisherConfidence = domain.PublisherConfidence
+	resp.PublisherDomain = domain.CanonicalHost
 }
 
 func (s *Service) cachedRejectionResponse(r *storage.URLRejection) *SubmitResponse {

@@ -199,7 +199,7 @@ const analysisColumns = `id, domain_id, article_id, canonical_url_hash, canonica
 	attempts, available_at, locked_at, lock_expires_at, error_code, scanned_at, attempted_at,
 	started_at, completed_at, category, misinformation_level, manipulation_level, bias_value,
 	bias_applicable, rejection_reason, rejection_message, rationale, content_hash, evidence_bundle_hash,
-	analyzer_version, rescan_of, created_at`
+	analyzer_version, rescan_of, title, created_at`
 
 func scanAnalysis(row *sql.Row) (*Analysis, error) {
 	var a Analysis
@@ -208,7 +208,7 @@ func scanAnalysis(row *sql.Row) (*Analysis, error) {
 		&a.ScannedAt, &a.AttemptedAt, &a.StartedAt, &a.CompletedAt, &a.Category,
 		&a.MisinformationLevel, &a.ManipulationLevel, &a.BiasValue, &a.BiasApplicable,
 		&a.RejectionReason, &a.RejectionMessage, &a.Rationale, &a.ContentHash, &a.EvidenceBundleHash,
-		&a.AnalyzerVersion, &a.RescanOf, &a.CreatedAt)
+		&a.AnalyzerVersion, &a.RescanOf, &a.Title, &a.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -312,14 +312,15 @@ func RecoverStaleRunning(ctx context.Context, db *sql.DB, now time.Time) (int64,
 // minute-precision scan timestamp and the short AI rationale.
 func SetAnalysisSucceeded(ctx context.Context, db *sql.DB, id string, scannedAt time.Time,
 	category string, misinfo, manipulation int, biasValue *int, biasApplicable bool,
-	rationale, contentHash, evidenceHash string) error {
+	rationale, contentHash, evidenceHash, title string) error {
 	_, err := db.ExecContext(ctx, `
 		UPDATE analyses SET status = 'succeeded', scanned_at = $2, completed_at = now(),
 			category = $3, misinformation_level = $4, manipulation_level = $5,
 			bias_value = $6, bias_applicable = $7, rationale = $8, content_hash = $9, evidence_bundle_hash = $10,
+			title = $11,
 			locked_at = NULL, lock_expires_at = NULL
 		WHERE id = $1`, id, scannedAt, category, misinfo, manipulation,
-		biasValue, biasApplicable, rationale, contentHash, evidenceHash)
+		biasValue, biasApplicable, rationale, contentHash, evidenceHash, title)
 	return err
 }
 

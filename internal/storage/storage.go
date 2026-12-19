@@ -150,6 +150,7 @@ type Analysis struct {
 	EvidenceBundleHash  *string
 	AnalyzerVersion     string
 	RescanOf            *string
+	Title               *string
 	CreatedAt           time.Time
 }
 

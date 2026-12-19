@@ -416,7 +416,7 @@ func (p *Pipeline) Run(ctx context.Context, a *storage.Analysis, sink EventSink)
 	if err := storage.SetAnalysisSucceeded(ctx, p.DB, a.ID, scannedAt,
 		result.Category, result.MisinformationLevel, result.ManipulationLevel,
 		result.BiasValue, result.BiasApplicable, result.Rationale,
-		classification.ContentHash, bundle.BundleHash); err != nil {
+		classification.ContentHash, bundle.BundleHash, classification.Title); err != nil {
 		return fail(&infraError{err})
 	}
 	emit("completed", map[string]any{
